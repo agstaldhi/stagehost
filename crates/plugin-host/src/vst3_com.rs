@@ -1,14 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use libloading::Library;
 use vst3::Steinberg::Vst::IAttributeList_::AttrID;
 use vst3::Steinberg::Vst::{
     IAttributeList, IAttributeListTrait, IComponentHandler, IComponentHandlerTrait,
-    IHostApplication, IHostApplicationTrait, IMessage, IMessageTrait, ParamID, ParamValue, TChar,
+    IHostApplication, IHostApplicationTrait, IMessage, IMessageTrait, IParamValueQueue,
+    IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait, ParamID, ParamValue, TChar,
 };
 use vst3::Steinberg::{
     char16, int32, int64, kInvalidArgument, kNoInterface, kOutOfMemory, kResultFalse, kResultOk,
@@ -197,7 +199,17 @@ fn tuid_ptr_to_bytes(ptr: *const TUID) -> [u8; 16] {
     out
 }
 
-pub(crate) struct HostComponentHandler;
+pub(crate) struct HostComponentHandler {
+    ui_edit_tx: Mutex<rtrb::Producer<(u32, f64)>>,
+}
+
+impl HostComponentHandler {
+    pub(crate) fn new(ui_edit_tx: rtrb::Producer<(u32, f64)>) -> Self {
+        Self {
+            ui_edit_tx: Mutex::new(ui_edit_tx),
+        }
+    }
+}
 
 impl Class for HostComponentHandler {
     type Interfaces = (IComponentHandler,);
@@ -208,7 +220,10 @@ impl IComponentHandlerTrait for HostComponentHandler {
         kResultOk
     }
 
-    unsafe fn performEdit(&self, _id: ParamID, _value_normalized: ParamValue) -> tresult {
+    unsafe fn performEdit(&self, id: ParamID, value_normalized: ParamValue) -> tresult {
+        if let Ok(mut tx) = self.ui_edit_tx.lock() {
+            let _ = tx.push((id, value_normalized));
+        }
         kResultOk
     }
 
@@ -218,6 +233,172 @@ impl IComponentHandlerTrait for HostComponentHandler {
 
     unsafe fn restartComponent(&self, _flags: int32) -> tresult {
         kResultOk
+    }
+}
+
+pub(crate) struct HostParamValueQueue {
+    param_id: AtomicU32,
+    value_bits: AtomicU64,
+    has_point: AtomicBool,
+}
+
+impl HostParamValueQueue {
+    fn new() -> Self {
+        Self {
+            param_id: AtomicU32::new(0),
+            value_bits: AtomicU64::new(0.0f64.to_bits()),
+            has_point: AtomicBool::new(false),
+        }
+    }
+
+    fn set_single(&self, id: ParamID, value: ParamValue) {
+        self.param_id.store(id, Ordering::Relaxed);
+        self.value_bits.store(value.to_bits(), Ordering::Relaxed);
+        self.has_point.store(true, Ordering::Relaxed);
+    }
+
+    fn clear(&self) {
+        self.has_point.store(false, Ordering::Relaxed);
+    }
+}
+
+impl Class for HostParamValueQueue {
+    type Interfaces = (IParamValueQueue,);
+}
+
+impl IParamValueQueueTrait for HostParamValueQueue {
+    unsafe fn getParameterId(&self) -> ParamID {
+        self.param_id.load(Ordering::Relaxed)
+    }
+
+    unsafe fn getPointCount(&self) -> int32 {
+        i32::from(self.has_point.load(Ordering::Relaxed))
+    }
+
+    unsafe fn getPoint(
+        &self,
+        index: int32,
+        sample_offset: *mut int32,
+        value: *mut ParamValue,
+    ) -> tresult {
+        if index != 0 || !self.has_point.load(Ordering::Relaxed) {
+            return kInvalidArgument;
+        }
+        if !sample_offset.is_null() {
+            unsafe { *sample_offset = 0 };
+        }
+        if !value.is_null() {
+            unsafe { *value = f64::from_bits(self.value_bits.load(Ordering::Relaxed)) };
+        }
+        kResultOk
+    }
+
+    unsafe fn addPoint(
+        &self,
+        _sample_offset: int32,
+        value: ParamValue,
+        index: *mut int32,
+    ) -> tresult {
+        self.value_bits.store(value.to_bits(), Ordering::Relaxed);
+        self.has_point.store(true, Ordering::Relaxed);
+        if !index.is_null() {
+            unsafe { *index = 0 };
+        }
+        kResultOk
+    }
+}
+
+pub(crate) struct HostParameterChanges {
+    queues: Vec<(ComWrapper<HostParamValueQueue>, vst3::ComPtr<IParamValueQueue>)>,
+    active_count: AtomicUsize,
+}
+
+impl HostParameterChanges {
+    pub(crate) fn new(capacity: usize) -> Self {
+        let mut queues = Vec::with_capacity(capacity);
+        for _ in 0..capacity {
+            let wrapper = ComWrapper::new(HostParamValueQueue::new());
+            if let Some(ptr) = wrapper.to_com_ptr::<IParamValueQueue>() {
+                queues.push((wrapper, ptr));
+            }
+        }
+        Self {
+            queues,
+            active_count: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        let count = self.active_count.swap(0, Ordering::Relaxed);
+        for (q, _) in self.queues.iter().take(count) {
+            q.clear();
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.active_count.load(Ordering::Relaxed) == 0
+    }
+
+    pub(crate) fn push(&self, id: ParamID, value: ParamValue) {
+        let count = self.active_count.load(Ordering::Relaxed);
+        for (q, _) in self.queues.iter().take(count) {
+            if q.param_id.load(Ordering::Relaxed) == id {
+                q.set_single(id, value);
+                return;
+            }
+        }
+        if count < self.queues.len() {
+            self.queues[count].0.set_single(id, value);
+            self.active_count.store(count + 1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Class for HostParameterChanges {
+    type Interfaces = (IParameterChanges,);
+}
+
+impl IParameterChangesTrait for HostParameterChanges {
+    unsafe fn getParameterCount(&self) -> int32 {
+        self.active_count.load(Ordering::Relaxed) as int32
+    }
+
+    unsafe fn getParameterData(&self, index: int32) -> *mut IParamValueQueue {
+        if index < 0 {
+            return ptr::null_mut();
+        }
+        let count = self.active_count.load(Ordering::Relaxed);
+        let idx = index as usize;
+        if idx >= count {
+            return ptr::null_mut();
+        }
+        self.queues[idx].1.as_ptr()
+    }
+
+    unsafe fn addParameterData(&self, id: *const ParamID, index: *mut int32) -> *mut IParamValueQueue {
+        if id.is_null() {
+            return ptr::null_mut();
+        }
+        let param_id = unsafe { *id };
+        let count = self.active_count.load(Ordering::Relaxed);
+        for (i, (q, ptr)) in self.queues.iter().take(count).enumerate() {
+            if q.param_id.load(Ordering::Relaxed) == param_id {
+                if !index.is_null() {
+                    unsafe { *index = i as int32 };
+                }
+                return ptr.as_ptr();
+            }
+        }
+        if count < self.queues.len() {
+            self.queues[count].0.param_id.store(param_id, Ordering::Relaxed);
+            self.queues[count].0.has_point.store(false, Ordering::Relaxed);
+            self.active_count.store(count + 1, Ordering::Relaxed);
+            if !index.is_null() {
+                unsafe { *index = count as int32 };
+            }
+            return self.queues[count].1.as_ptr();
+        }
+        ptr::null_mut()
     }
 }
 
@@ -255,16 +436,18 @@ impl IPlugFrameTrait for HostPlugFrame {
     }
 }
 
+const MAX_MESSAGE_ID_HISTORY: usize = 64;
+
 struct MessageState {
     id: CString,
-    id_history: Vec<CString>,
+    id_history: VecDeque<CString>,
 }
 
 impl Default for MessageState {
     fn default() -> Self {
         Self {
             id: CString::new("").unwrap_or_default(),
-            id_history: Vec::new(),
+            id_history: VecDeque::new(),
         }
     }
 }
@@ -305,8 +488,16 @@ impl IMessageTrait for HostMessage {
         }
         let cstr = unsafe { CStr::from_ptr(id) }.to_owned();
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.id == cstr {
+            return;
+        }
         let old = std::mem::replace(&mut guard.id, cstr);
-        guard.id_history.push(old);
+        if !old.as_bytes().is_empty() {
+            if guard.id_history.len() >= MAX_MESSAGE_ID_HISTORY {
+                guard.id_history.pop_front();
+            }
+            guard.id_history.push_back(old);
+        }
     }
 
     unsafe fn getAttributes(&self) -> *mut IAttributeList {
@@ -590,11 +781,15 @@ impl IBStreamTrait for MemoryBStream {
 
 #[cfg(test)]
 mod tests {
-    use vst3::Steinberg::Vst::{IAttributeListTrait, IHostApplication, IHostApplicationTrait, IMessage, IMessageTrait};
+    use vst3::Steinberg::Vst::{
+        IAttributeListTrait, IComponentHandler, IComponentHandlerTrait, IHostApplication,
+        IHostApplicationTrait, IMessage, IMessageTrait, IParamValueQueueTrait, IParameterChanges,
+        IParameterChangesTrait,
+    };
     use vst3::Steinberg::{kResultOk, IBStream, IBStreamTrait, TUID};
-    use vst3::{ComPtr, ComWrapper, Interface};
+    use vst3::{ComPtr, ComRef, ComWrapper, Interface};
 
-    use super::{HostApplication, MemoryBStream};
+    use super::{HostApplication, HostComponentHandler, HostParameterChanges, MemoryBStream};
 
     #[test]
     fn host_application_creates_imessage_with_attributes() {
@@ -645,5 +840,35 @@ mod tests {
             assert_eq!(s.read(buf.as_mut_ptr().cast(), buf.len() as i32, &mut read_n), kResultOk);
             assert_eq!(&buf[..read_n as usize], &payload);
         }
+    }
+
+    #[test]
+    fn parameter_changes_and_component_handler_roundtrip() {
+        let (tx, mut rx) = rtrb::RingBuffer::<(u32, f64)>::new(16);
+        let handler = ComWrapper::new(HostComponentHandler::new(tx));
+        let handler_ptr = handler.to_com_ptr::<IComponentHandler>().expect("IComponentHandler");
+        unsafe {
+            assert_eq!(handler_ptr.performEdit(42, 0.75), kResultOk);
+        }
+        assert_eq!(rx.pop(), Ok((42, 0.75)));
+
+        let changes = ComWrapper::new(HostParameterChanges::new(8));
+        changes.push(42, 0.75);
+        changes.push(42, 0.25); // coalesces same param_id in block
+        let changes_ptr = changes.to_com_ptr::<IParameterChanges>().expect("IParameterChanges");
+        unsafe {
+            assert_eq!(changes_ptr.getParameterCount(), 1);
+            let q = changes_ptr.getParameterData(0);
+            let q_ref = ComRef::from_raw(q).expect("IParamValueQueue");
+            assert_eq!(q_ref.getParameterId(), 42);
+            assert_eq!(q_ref.getPointCount(), 1);
+            let mut offset = -1;
+            let mut val = 0.0;
+            assert_eq!(q_ref.getPoint(0, &mut offset, &mut val), kResultOk);
+            assert_eq!(offset, 0);
+            assert!((val - 0.25).abs() < 1e-9);
+        }
+        changes.clear();
+        assert!(changes.is_empty());
     }
 }

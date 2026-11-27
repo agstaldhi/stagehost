@@ -8,9 +8,9 @@ use tracing::warn;
 use vst3::Steinberg::Vst::{
     AudioBusBuffers, AudioBusBuffers__type0, BusDirections_, BusInfo, BusTypes_, Chord, FrameRate,
     IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentHandler, IComponentTrait,
-    IConnectionPoint, IConnectionPointTrait, IEditController, IEditControllerTrait, MediaTypes_,
-    ProcessContext, ProcessContext_, ProcessData, ProcessModes_, ProcessSetup, SpeakerArr,
-    SymbolicSampleSizes_,
+    IConnectionPoint, IConnectionPointTrait, IEditController, IEditControllerTrait,
+    IParameterChanges, MediaTypes_, ProcessContext, ProcessContext_, ProcessData, ProcessModes_,
+    ProcessSetup, SpeakerArr, SymbolicSampleSizes_,
 };
 use vst3::Steinberg::{
     char16, char8, int32, kResultOk, kResultTrue, FUnknown, IBStream, IPlugFrame, IPlugView,
@@ -20,7 +20,8 @@ use vst3::Steinberg::{
 use vst3::{ComPtr, ComWrapper, Interface};
 
 use crate::vst3_com::{
-    HostApplication, HostComponentHandler, HostPlugFrame, MemoryBStream, Vst3ModuleGuard,
+    HostApplication, HostComponentHandler, HostParameterChanges, HostPlugFrame, MemoryBStream,
+    Vst3ModuleGuard,
 };
 use crate::{
     AudioPluginInstance, PluginDescriptor, PluginError, PluginFormat, PluginParamInfo,
@@ -187,7 +188,9 @@ pub struct Vst3PluginInstance {
     prepared_sample_rate: f64,
     sample_cursor: i64,
     in_audio_bus_count: usize,
+    out_audio_bus_count: usize,
     main_bus_index: Option<usize>,
+    main_in_channels: usize,
     sidechain_bus_index: Option<usize>,
     sidechain_channels: usize,
     output_channels: usize,
@@ -198,7 +201,13 @@ pub struct Vst3PluginInstance {
     silent_scratch: Vec<f32>,
     out_scratch_l: Vec<f32>,
     out_scratch_r: Vec<f32>,
+    extra_out_scratches: Vec<Vec<f32>>,
     in_buses: Vec<AudioBusBuffers>,
+    param_changes: ComWrapper<HostParameterChanges>,
+    param_changes_ptr: ComPtr<IParameterChanges>,
+    pending_params: Vec<(u32, f64)>,
+    ui_edit_rx: rtrb::Consumer<(u32, f64)>,
+    audio_to_ui_tx: rtrb::Producer<(u32, f64)>,
 }
 
 /// Main-thread UI and state handle paired with a [`Vst3PluginInstance`].
@@ -208,6 +217,7 @@ pub struct Vst3UiHandle {
     plug_frame: Option<ComWrapper<HostPlugFrame>>,
     requested_size: Arc<Mutex<Option<(u32, u32)>>>,
     editor_unavailable: bool,
+    audio_to_ui_rx: rtrb::Consumer<(u32, f64)>,
 }
 
 fn obtain_edit_controller(
@@ -341,7 +351,9 @@ impl Vst3PluginInstance {
         let (controller, controller_is_separate) =
             obtain_edit_controller(&factory, &component, &host_unknown);
 
-        let comp_handler = ComWrapper::new(HostComponentHandler);
+        let (ui_edit_tx, ui_edit_rx) = rtrb::RingBuffer::<(u32, f64)>::new(256);
+        let (audio_to_ui_tx, audio_to_ui_rx) = rtrb::RingBuffer::<(u32, f64)>::new(256);
+        let comp_handler = ComWrapper::new(HostComponentHandler::new(ui_edit_tx));
         let mut connection_points = None;
         if let Some(ref ctrl) = controller {
             if let Some(handler_ptr) = comp_handler.to_com_ptr::<IComponentHandler>() {
@@ -385,6 +397,7 @@ impl Vst3PluginInstance {
         let mut main_bus_index: Option<usize> = None;
         let mut sidechain_bus_index: Option<usize> = None;
         let mut sidechain_channels: usize = 0;
+        let out_audio_bus_count;
         unsafe {
             let in_audio = component.getBusCount(MediaTypes_::kAudio, BusDirections_::kInput);
             if in_audio > 0 {
@@ -439,8 +452,11 @@ impl Vst3PluginInstance {
                 descriptor.has_sidechain = sidechain_bus_index.is_some();
             }
             let out_audio = component.getBusCount(MediaTypes_::kAudio, BusDirections_::kOutput);
+            out_audio_bus_count = out_audio.max(0) as usize;
             if out_audio > 0 {
                 let _ = component.activateBus(MediaTypes_::kAudio, BusDirections_::kOutput, 0, 1);
+            } else {
+                descriptor.audio_outputs = 0;
             }
             let in_events = component.getBusCount(MediaTypes_::kEvent, BusDirections_::kInput);
             if in_events > 0 {
@@ -469,6 +485,14 @@ impl Vst3PluginInstance {
             active: AtomicBool::new(false),
             processing: AtomicBool::new(false),
         });
+        let param_changes = ComWrapper::new(HostParameterChanges::new(64));
+        let param_changes_ptr = param_changes
+            .to_com_ptr::<IParameterChanges>()
+            .ok_or_else(|| PluginError::InitFailed {
+                context: "IParameterChanges",
+                detail: "failed to construct HostParameterChanges".to_string(),
+            })?;
+
         let audio = Self {
             descriptor,
             shared: Arc::clone(&shared),
@@ -476,10 +500,12 @@ impl Vst3PluginInstance {
             prepared_sample_rate: 0.0,
             sample_cursor: 0,
             in_audio_bus_count: active_in_bus_len,
+            out_audio_bus_count,
             main_bus_index,
+            main_in_channels: 2,
             sidechain_bus_index,
             sidechain_channels,
-            output_channels: 2,
+            output_channels: if out_audio_bus_count > 0 { 2 } else { 0 },
             in_scratch_l: vec![0.0; 1024],
             in_scratch_r: vec![0.0; 1024],
             sc_scratch_l: vec![0.0; 1024],
@@ -487,6 +513,7 @@ impl Vst3PluginInstance {
             silent_scratch: vec![0.0; 1024],
             out_scratch_l: vec![0.0; 1024],
             out_scratch_r: vec![0.0; 1024],
+            extra_out_scratches: Vec::new(),
             in_buses: (0..active_in_bus_len)
                 .map(|_| AudioBusBuffers {
                     numChannels: 0,
@@ -496,6 +523,11 @@ impl Vst3PluginInstance {
                     },
                 })
                 .collect(),
+            param_changes,
+            param_changes_ptr,
+            pending_params: Vec::with_capacity(64),
+            ui_edit_rx,
+            audio_to_ui_tx,
         };
         let ui = Vst3UiHandle {
             shared,
@@ -503,6 +535,7 @@ impl Vst3PluginInstance {
             plug_frame: None,
             requested_size: Arc::new(Mutex::new(None)),
             editor_unavailable: false,
+            audio_to_ui_rx,
         };
         Ok((audio, ui))
     }
@@ -562,7 +595,10 @@ impl AudioPluginInstance for Vst3PluginInstance {
                         self.sidechain_channels = 1;
                     }
                 }
-            } else if self.main_bus_index == Some(0) && self.in_audio_bus_count == 1 {
+            } else if self.main_bus_index == Some(0)
+                && self.in_audio_bus_count == 1
+                && self.out_audio_bus_count > 0
+            {
                 let mut in_arrs = [SpeakerArr::kStereo];
                 let mut out_arrs = [SpeakerArr::kStereo];
                 let _ = self.shared.processor.setBusArrangements(
@@ -573,14 +609,38 @@ impl AudioPluginInstance for Vst3PluginInstance {
                 );
             }
 
-            let mut out_arr = SpeakerArr::kStereo;
-            if self.shared.processor.getBusArrangement(BusDirections_::kOutput, 0, &mut out_arr)
-                == kResultOk
-                && out_arr == SpeakerArr::kMono
-            {
-                self.output_channels = 1;
+            if let Some(m_idx) = self.main_bus_index {
+                let mut in_arr = SpeakerArr::kStereo;
+                if self.shared.processor.getBusArrangement(
+                    BusDirections_::kInput,
+                    m_idx as int32,
+                    &mut in_arr,
+                ) == kResultOk
+                {
+                    self.main_in_channels = (in_arr.count_ones() as usize).clamp(1, 2);
+                } else {
+                    self.main_in_channels = 2;
+                }
+            }
+
+            if self.out_audio_bus_count == 0 {
+                self.output_channels = 0;
             } else {
-                self.output_channels = 2;
+                let mut out_arr = SpeakerArr::kStereo;
+                if self.shared.processor.getBusArrangement(BusDirections_::kOutput, 0, &mut out_arr)
+                    == kResultOk
+                {
+                    let count = (out_arr.count_ones() as usize).clamp(1, 8);
+                    self.output_channels = count;
+                } else {
+                    self.output_channels = 2;
+                }
+            }
+            let extra_needed = self.output_channels.saturating_sub(2);
+            self.extra_out_scratches
+                .resize_with(extra_needed, || vec![0.0; self.max_block_size]);
+            for buf in &mut self.extra_out_scratches {
+                buf.resize(self.max_block_size, 0.0);
             }
 
             let mut setup = ProcessSetup {
@@ -637,7 +697,9 @@ impl AudioPluginInstance for Vst3PluginInstance {
             let n0 = inputs[0].len().min(frames);
             let n1 = inputs[1].len().min(frames);
             self.in_scratch_l[..n0].copy_from_slice(&inputs[0][..n0]);
+            self.in_scratch_l[n0..frames].fill(0.0);
             self.in_scratch_r[..n1].copy_from_slice(&inputs[1][..n1]);
+            self.in_scratch_r[n1..frames].fill(0.0);
         } else {
             self.in_scratch_l[..frames].fill(0.0);
             self.in_scratch_r[..frames].fill(0.0);
@@ -672,16 +734,32 @@ impl AudioPluginInstance for Vst3PluginInstance {
 
         self.out_scratch_l[..frames].fill(0.0);
         self.out_scratch_r[..frames].fill(0.0);
+        for extra in &mut self.extra_out_scratches {
+            extra[..frames].fill(0.0);
+        }
 
         let mut in_ptrs = [self.in_scratch_l.as_mut_ptr(), self.in_scratch_r.as_mut_ptr()];
         let mut sc_ptrs = [self.sc_scratch_l.as_mut_ptr(), self.sc_scratch_r.as_mut_ptr()];
         let mut silent_ptrs = [self.silent_scratch.as_mut_ptr(), self.silent_scratch.as_mut_ptr()];
-        let mut out_ptrs = [self.out_scratch_l.as_mut_ptr(), self.out_scratch_r.as_mut_ptr()];
+        let mut out_ptrs = [ptr::null_mut(); 8];
+        out_ptrs[0] = self.out_scratch_l.as_mut_ptr();
+        out_ptrs[1] = self.out_scratch_r.as_mut_ptr();
+        for (idx, extra) in self.extra_out_scratches.iter_mut().enumerate().take(6) {
+            out_ptrs[2 + idx] = extra.as_mut_ptr();
+        }
+
+        self.param_changes.clear();
+        for (param_id, val) in self.pending_params.drain(..) {
+            self.param_changes.push(param_id, val);
+        }
+        while let Ok((param_id, val)) = self.ui_edit_rx.pop() {
+            self.param_changes.push(param_id, val);
+        }
 
         for (idx, bus) in self.in_buses.iter_mut().enumerate() {
             if Some(idx) == self.main_bus_index {
                 *bus = AudioBusBuffers {
-                    numChannels: 2,
+                    numChannels: self.main_in_channels.clamp(1, 2) as int32,
                     silenceFlags: 0,
                     __field0: AudioBusBuffers__type0 {
                         channelBuffers32: in_ptrs.as_mut_ptr(),
@@ -748,19 +826,29 @@ impl AudioPluginInstance for Vst3PluginInstance {
             samplesToNextClock: 0,
         };
 
+        let input_param_ptr = if self.param_changes.is_empty() {
+            ptr::null_mut()
+        } else {
+            self.param_changes_ptr.as_ptr()
+        };
+        let has_output_bus = self.out_audio_bus_count > 0 && self.output_channels > 0;
         let mut data = ProcessData {
             processMode: ProcessModes_::kRealtime,
             symbolicSampleSize: SymbolicSampleSizes_::kSample32,
             numSamples: frames as int32,
             numInputs: self.in_buses.len() as int32,
-            numOutputs: 1,
+            numOutputs: if has_output_bus { 1 } else { 0 },
             inputs: if self.in_buses.is_empty() {
                 ptr::null_mut()
             } else {
                 self.in_buses.as_mut_ptr()
             },
-            outputs: &mut out_bus,
-            inputParameterChanges: ptr::null_mut(),
+            outputs: if has_output_bus {
+                &mut out_bus
+            } else {
+                ptr::null_mut()
+            },
+            inputParameterChanges: input_param_ptr,
             outputParameterChanges: ptr::null_mut(),
             inputEvents: ptr::null_mut(),
             outputEvents: ptr::null_mut(),
@@ -770,11 +858,16 @@ impl AudioPluginInstance for Vst3PluginInstance {
         let rc = unsafe { self.shared.processor.process(&mut data) };
         self.sample_cursor = self.sample_cursor.wrapping_add(frames as i64);
         if rc == kResultOk {
-            outputs[0][..frames].copy_from_slice(&self.out_scratch_l[..frames]);
-            if self.output_channels == 1 {
-                outputs[1][..frames].copy_from_slice(&self.out_scratch_l[..frames]);
+            if !has_output_bus {
+                outputs[0][..frames].fill(0.0);
+                outputs[1][..frames].fill(0.0);
             } else {
-                outputs[1][..frames].copy_from_slice(&self.out_scratch_r[..frames]);
+                outputs[0][..frames].copy_from_slice(&self.out_scratch_l[..frames]);
+                if self.output_channels == 1 {
+                    outputs[1][..frames].copy_from_slice(&self.out_scratch_l[..frames]);
+                } else {
+                    outputs[1][..frames].copy_from_slice(&self.out_scratch_r[..frames]);
+                }
             }
         }
     }
@@ -784,11 +877,9 @@ impl AudioPluginInstance for Vst3PluginInstance {
     }
 
     fn set_parameter(&mut self, param_id: u32, value: f32) {
-        if let Some(ref ctrl) = self.shared.controller {
-            unsafe {
-                let _ = ctrl.setParamNormalized(param_id, value as f64);
-            }
-        }
+        let clamped = (value as f64).clamp(0.0, 1.0);
+        self.pending_params.push((param_id, clamped));
+        let _ = self.audio_to_ui_tx.push((param_id, clamped));
     }
 
     fn load_state(&mut self, data: &[u8]) -> Result<(), PluginError> {
@@ -822,6 +913,21 @@ impl AudioPluginInstance for Vst3PluginInstance {
             return 0;
         }
         unsafe { self.shared.processor.getLatencySamples() }
+    }
+
+    fn reset_dsp(&mut self) {
+        if !self.shared.active.load(Ordering::Acquire) {
+            return;
+        }
+        unsafe {
+            if self.shared.processing.load(Ordering::Acquire) {
+                let _ = self.shared.processor.setProcessing(0);
+            }
+            let proc_rc = self.shared.processor.setProcessing(1);
+            self.shared
+                .processing
+                .store(proc_rc == kResultOk || proc_rc == 1, Ordering::Release);
+        }
     }
 }
 
@@ -901,6 +1007,16 @@ impl PluginUiHandle for Vst3UiHandle {
             }
         }
         self.plug_frame.take();
+    }
+
+    fn idle(&mut self) {
+        while let Ok((param_id, val)) = self.audio_to_ui_rx.pop() {
+            if let Some(ref ctrl) = self.shared.controller {
+                unsafe {
+                    let _ = ctrl.setParamNormalized(param_id, val);
+                }
+            }
+        }
     }
 
     fn preferred_size(&self) -> Option<(u32, u32)> {

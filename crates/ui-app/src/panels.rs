@@ -6,14 +6,14 @@ use audio_core::{format_midi_note, AudioDriverBackend};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
 use plugin_host::{PluginFormat, PluginParamInfo};
 use session_core::{
-    default_app_config_dir, BuiltInEffectKind, InputChannelMode, KeyBindingAction, KeyComboSpec,
-    PluginKind, PluginSlotConfig, RackConfig, SidechainConfig, SidechainSourceKind,
+    BuiltInEffectKind, InputChannelMode, KeyBindingAction, KeyComboSpec, PluginKind,
+    PluginSlotConfig, RackConfig, SidechainConfig, SidechainSourceKind,
 };
 use uuid::Uuid;
 
 use crate::app::{
-    is_builtin_shortcut, is_settings_bundle_path, KeybindDraftAction, PendingSessionAction,
-    PluginFilterFormat, PluginFilterRole, SettingsCategory, StageHostApp,
+    app_config_path, app_preferences_path, is_builtin_shortcut, KeybindDraftAction,
+    PendingSessionAction, PluginFilterFormat, PluginFilterRole, SettingsCategory, StageHostApp,
 };
 use crate::file_dialog;
 use crate::theme::{
@@ -36,84 +36,34 @@ pub fn draw_menu_bar(app: &mut StageHostApp, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.x = 16.0;
         ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
         ui.menu_button("File", |ui| {
-            if ui.button("New Session").clicked() {
+            if ui.button("New Config").clicked() {
                 app.request_new_session();
                 ui.close();
             }
-            if ui.button("Open Session...").clicked() {
+            if ui.button("Open Config...").clicked() {
                 ui.close();
                 if let Some(path) = file_dialog::pick_open_file(
-                    "Open StageHost Session",
-                    "StageHost Session (*.stagehost.json)",
-                    "*.stagehost.json;*.json",
+                    "Open StageHost Config",
+                    "StageHost Config (*.stagehost.json, *.json)",
+                    "*.stagehost.json;*.stagehost-settings.json;*.json",
                 ) {
                     app.request_load_session(path);
                 }
             }
-            if ui.button("Save Session (Ctrl+S)").clicked() {
+            if ui.button("Save Config (Ctrl+S)").clicked() {
                 app.save_session_to_disk();
                 ui.close();
             }
-            if ui.button("Save Session As...").clicked() {
+            if ui.button("Save Config As...").clicked() {
                 ui.close();
                 if let Some(path) = file_dialog::pick_save_file(
-                    "Save StageHost Session As",
-                    "session.stagehost.json",
-                    "StageHost Session (*.stagehost.json)",
+                    "Save StageHost Config As",
+                    "rig.stagehost.json",
+                    "StageHost Config (*.stagehost.json)",
                     "*.stagehost.json",
                 ) {
                     app.session_path_input = path.display().to_string();
                     app.save_session_to_disk();
-                }
-            }
-            ui.separator();
-            if ui.button("Load Set List...").clicked() {
-                ui.close();
-                if let Some(path) = file_dialog::pick_open_file(
-                    "Open StageHost Set List",
-                    "StageHost Set List (*.stagelist.json)",
-                    "*.stagelist.json;*.json",
-                ) {
-                    app.setlist_path_input = path.display().to_string();
-                    app.load_setlist_from_disk();
-                }
-            }
-            if ui.button("Save Set List").clicked() {
-                app.save_setlist_to_disk();
-                ui.close();
-            }
-            if ui.button("Save Set List As...").clicked() {
-                ui.close();
-                if let Some(path) = file_dialog::pick_save_file(
-                    "Save StageHost Set List As",
-                    "setlist.stagelist.json",
-                    "StageHost Set List (*.stagelist.json)",
-                    "*.stagelist.json",
-                ) {
-                    app.setlist_path_input = path.display().to_string();
-                    app.save_setlist_to_disk();
-                }
-            }
-            ui.separator();
-            if ui.button("Save All Settings to File...").clicked() {
-                ui.close();
-                if let Some(path) = file_dialog::pick_save_file(
-                    "Save All StageHost Settings",
-                    "stagehost.stagehost-settings.json",
-                    "StageHost All Settings (*.stagehost-settings.json)",
-                    "*.stagehost-settings.json",
-                ) {
-                    app.export_all_settings_file(&path);
-                }
-            }
-            if ui.button("Load All Settings from File...").clicked() {
-                ui.close();
-                if let Some(path) = file_dialog::pick_open_file(
-                    "Load All StageHost Settings",
-                    "StageHost All Settings (*.stagehost-settings.json)",
-                    "*.stagehost-settings.json;*.json",
-                ) {
-                    app.import_all_settings_file(&path);
                 }
             }
             ui.separator();
@@ -146,7 +96,7 @@ pub fn draw_menu_bar(app: &mut StageHostApp, ui: &mut egui::Ui) {
 
         ui.menu_button("View", |ui| {
             if ui
-                .checkbox(&mut app.show_left_pane, "Session List & Sub-Sessions Pane")
+                .checkbox(&mut app.show_left_pane, "Config List Pane")
                 .changed()
             {
                 app.save_preferences();
@@ -203,6 +153,13 @@ pub fn draw_menu_bar(app: &mut StageHostApp, ui: &mut egui::Ui) {
                 app.panic_audio();
                 ui.close();
             }
+            let mut tuner_active = app.tuner_enabled;
+            if ui
+                .add_enabled(running, egui::Checkbox::new(&mut tuner_active, "Chromatic Tuner"))
+                .changed()
+            {
+                app.set_tuner_enabled(tuner_active);
+            }
             if ui.button("Audio & Plugin Options...").clicked() {
                 app.refresh_devices();
                 open_options_window(app, ui.ctx(), Some(SettingsCategory::AudioEngine));
@@ -245,6 +202,7 @@ pub fn draw_menu_bar(app: &mut StageHostApp, ui: &mut egui::Ui) {
             {
                 app.push_undo_checkpoint();
                 app.session.key_bindings.clear();
+                app.mark_autosave_dirty();
                 app.set_status("Cleared all key bindings", false);
                 ui.close();
             }
@@ -253,7 +211,7 @@ pub fn draw_menu_bar(app: &mut StageHostApp, ui: &mut egui::Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add(
                 egui::Label::new(
-                    RichText::new("PgUp/PgDn: Song | Alt+1..9: Sub-Session")
+                    RichText::new("PgUp/PgDn: Switch Config")
                         .small()
                         .color(TEXT_MUTED),
                 )
@@ -270,137 +228,65 @@ pub fn draw_menu_bar(app: &mut StageHostApp, ui: &mut egui::Ui) {
 }
 
 pub fn draw_top_transport_bar(app: &mut StageHostApp, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        draw_engine_controls(app, ui);
-        ui.separator();
-        draw_stage_display(app, ui);
+    let row_h = 26.0;
+    let full_width = ui.available_width().max(120.0);
+    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(full_width, row_h), egui::Sense::hover());
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            draw_quick_monitor_controls(app, ui);
-            if app.tuner_enabled {
-                ui.separator();
-                draw_tuner_readout(app, ui);
-            }
-        });
-    });
+    let mut right_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(row_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    draw_quick_monitor_controls(app, &mut right_ui);
+    if app.tuner_enabled {
+        right_ui.separator();
+        draw_tuner_readout(app, &mut right_ui);
+    }
+
+    let right_used_min_x = right_ui.min_rect().left();
+    let right_margin = (row_rect.right() - right_used_min_x + 12.0).max(0.0);
+    let sym_half = (row_rect.width() * 0.5 - right_margin).max(60.0);
+    let center_x = row_rect.center().x;
+    let center_rect = if (center_x + sym_half) <= right_used_min_x - 8.0
+        && (center_x - sym_half) >= row_rect.left()
+    {
+        egui::Rect::from_min_max(
+            egui::pos2(center_x - sym_half, row_rect.top()),
+            egui::pos2(center_x + sym_half, row_rect.bottom()),
+        )
+    } else {
+        egui::Rect::from_min_max(
+            row_rect.min,
+            egui::pos2(
+                (right_used_min_x - 8.0).max(row_rect.left() + 60.0),
+                row_rect.bottom(),
+            ),
+        )
+    };
+
+    let mut center_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(center_rect)
+            .layout(egui::Layout::centered_and_justified(
+                egui::Direction::LeftToRight,
+            )),
+    );
+    draw_stage_display(app, &mut center_ui);
 }
 
-fn draw_engine_controls(app: &mut StageHostApp, ui: &mut egui::Ui) {
-    let running = app.audio_engine.is_running();
-    theme::draw_led_indicator(ui, running, AUDIO_GREEN);
-    let engine_text = if running { "Engine ON" } else { "Engine OFF" };
-    let engine_btn = if running {
-        egui::Button::new(RichText::new(engine_text).strong().color(TEXT_PRIMARY))
-            .fill(Color32::from_rgb(38, 60, 46))
-            .stroke(Stroke::new(1.0, AUDIO_GREEN))
+fn draw_stage_display(app: &StageHostApp, ui: &mut egui::Ui) {
+    let label = if let Some(ref pending) = app.pending_ui_config_load {
+        RichText::new(format!("Loading {}...", pending.label))
+            .size(14.5)
+            .strong()
+            .color(ACCENT_AMBER)
     } else {
-        egui::Button::new(RichText::new(engine_text).strong().color(AUDIO_YELLOW))
-            .fill(Color32::from_rgb(56, 46, 26))
-            .stroke(Stroke::new(1.0, AUDIO_YELLOW))
+        RichText::new(app.active_config_display_name())
+            .size(14.5)
+            .strong()
+            .color(TEXT_PRIMARY)
     };
-    if ui.add(engine_btn).clicked() {
-        if running {
-            app.stop_audio();
-        } else {
-            app.start_audio();
-        }
-    }
-
-    if ui
-        .add_enabled(
-            running,
-            egui::Button::new(RichText::new("Panic").color(AUDIO_YELLOW)),
-        )
-        .on_hover_text("Clear plugin tails and reset DSP buffers")
-        .clicked()
-    {
-        app.panic_audio();
-    }
-
-    let mut tuner_active = app.tuner_enabled;
-    if ui
-        .add_enabled(
-            running,
-            egui::Button::new(if tuner_active {
-                RichText::new("Tuner").strong().color(TEXT_ON_ACCENT)
-            } else {
-                RichText::new("Tuner").color(TEXT_SECONDARY)
-            })
-            .fill(if tuner_active {
-                ACCENT_AMBER
-            } else {
-                Color32::from_rgb(44, 47, 54)
-            }),
-        )
-        .on_hover_text("Toggle real-time chromatic tuner on input channel")
-        .clicked()
-    {
-        tuner_active = !tuner_active;
-        app.set_tuner_enabled(tuner_active);
-    }
-
-    if ui.button("Setup").on_hover_text("Audio & Plugin Host Settings").clicked() {
-        app.refresh_devices();
-        open_options_window(app, ui.ctx(), None);
-    }
-
-    let kb_count = app.session.key_bindings.len();
-    let kb_label = if kb_count > 0 {
-        format!("Keys ({kb_count})")
-    } else {
-        "Keys".to_string()
-    };
-    if ui
-        .button(kb_label)
-        .on_hover_text("Configure keyboard shortcuts for VST/CLAP plugins and racks")
-        .clicked()
-    {
-        open_keybindings_window(app, ui.ctx(), None);
-    }
-}
-
-fn draw_stage_display(app: &mut StageHostApp, ui: &mut egui::Ui) {
-    let has_setlist = !app.set_list.entries.is_empty();
-    if ui
-        .add_enabled(has_setlist, egui::Button::new("<").min_size(Vec2::new(24.0, 26.0)))
-        .on_hover_text("Previous Song (PageUp)")
-        .clicked()
-    {
-        app.step_setlist(-1);
-    }
-
-    let active_file = app.active_session_config_filename();
-
-    egui::Frame::new()
-        .fill(BG_WELL)
-        .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
-        .corner_radius(CornerRadius::same(2))
-        .inner_margin(egui::Margin::symmetric(12, 3))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(active_file)
-                    .size(14.5)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
-        });
-
-    if ui
-        .add_enabled(has_setlist, egui::Button::new(">").min_size(Vec2::new(24.0, 26.0)))
-        .on_hover_text("Next Song (PageDown)")
-        .clicked()
-    {
-        app.step_setlist(1);
-    }
-
-    if app.is_session_dirty()
-        && ui
-            .button(RichText::new("Save *").color(AUDIO_YELLOW))
-            .on_hover_text("Save current session (Ctrl+S)")
-            .clicked()
-    {
-        app.save_session_to_disk();
-    }
+    ui.add(egui::Label::new(label).truncate());
 }
 
 fn draw_tuner_readout(app: &StageHostApp, ui: &mut egui::Ui) {
@@ -606,8 +492,6 @@ pub fn draw_bottom_status_bar(app: &StageHostApp, ui: &mut egui::Ui) {
 pub fn draw_left_sidebar(app: &mut StageHostApp, ui: &mut egui::Ui) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         draw_session_list_section(app, ui);
-        ui.add_space(10.0);
-        draw_sub_session_section(app, ui);
     });
 }
 
@@ -629,208 +513,64 @@ fn draw_section_header(ui: &mut egui::Ui, title: &str, hint: Option<&str>) {
         });
 }
 
-fn draw_sub_session_section(app: &mut StageHostApp, ui: &mut egui::Ui) {
-    draw_section_header(ui, "SUB-SESSIONS", Some("Alt+1..9"));
-
-    let rename_key = ui.make_persistent_id("renaming_sub_session_id");
-    let mut renaming_id = ui
-        .ctx()
-        .data(|d| d.get_temp::<Option<Uuid>>(rename_key).flatten());
-    let mut activate_id: Option<Uuid> = None;
-    let mut update_id: Option<Uuid> = None;
-    let mut remove_id: Option<Uuid> = None;
-    let total_subs = app.session.sub_sessions.len();
-
-    egui::Frame::new()
-        .fill(BG_WELL)
-        .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
-        .corner_radius(CornerRadius::same(2))
-        .inner_margin(4.0)
-        .show(ui, |ui| {
-            for (idx, sub) in app.session.sub_sessions.iter_mut().enumerate() {
-                let is_active = app.session.active_sub_session == Some(sub.id);
-                let is_renaming = renaming_id == Some(sub.id);
-                let row_fill = if is_active {
-                    ACCENT_AMBER_DIM
-                } else {
-                    zebra_row_bg(idx)
-                };
-                egui::Frame::new()
-                    .fill(row_fill)
-                    .stroke(if is_active {
-                        Stroke::new(1.0, ACCENT_AMBER)
-                    } else {
-                        Stroke::NONE
-                    })
-                    .inner_margin(egui::Margin::symmetric(4, 2))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if is_renaming {
-                                let edit = ui.add(
-                                    egui::TextEdit::singleline(&mut sub.name).desired_width(110.0),
-                                );
-                                if edit.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                {
-                                    renaming_id = None;
-                                }
-                                if ui.small_button("Ok").clicked() {
-                                    renaming_id = None;
-                                }
-                            } else {
-                                let label = format!("{}. {}", idx + 1, sub.name);
-                                let text = if is_active {
-                                    RichText::new(label).strong().color(ACCENT_AMBER)
-                                } else {
-                                    RichText::new(label).color(TEXT_PRIMARY)
-                                };
-                                if ui
-                                    .add_sized([124.0, 20.0], egui::Button::new(text).frame(false))
-                                    .clicked()
-                                {
-                                    activate_id = Some(sub.id);
-                                }
-                                if ui
-                                    .small_button("Ren")
-                                    .on_hover_text("Rename sub-session")
-                                    .clicked()
-                                {
-                                    renaming_id = Some(sub.id);
-                                }
-                            }
-                            if ui
-                                .small_button("Upd")
-                                .on_hover_text("Overwrite snapshot with current rack states")
-                                .clicked()
-                            {
-                                update_id = Some(sub.id);
-                            }
-                            if total_subs > 1
-                                && ui
-                                    .small_button("x")
-                                    .on_hover_text("Delete sub-session")
-                                    .clicked()
-                            {
-                                remove_id = Some(sub.id);
-                            }
-                        });
-                    });
-            }
-        });
-
-    ui.ctx().data_mut(|d| d.insert_temp(rename_key, renaming_id));
-
-    if let Some(id) = activate_id {
-        app.activate_sub_session(id);
-    }
-    if let Some(id) = update_id {
-        app.push_undo_checkpoint();
-        if let Err(err) = app.session.update_sub_session(id) {
-            app.set_status(format!("Update sub-session failed: {err}"), true);
-        } else {
-            app.set_status("Updated active Sub-Session snapshot", false);
-        }
-    }
-    if let Some(id) = remove_id {
-        app.push_undo_checkpoint();
-        app.session.sub_sessions.retain(|s| s.id != id);
-        if app.session.active_sub_session == Some(id) {
-            app.session.active_sub_session = app.session.sub_sessions.first().map(|s| s.id);
-        }
-    }
-
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut app.new_sub_session_name)
-                .hint_text("Part name (e.g. Chorus)")
-                .desired_width(142.0),
-        );
-        if ui.button("+ Capture").clicked() {
-            app.push_undo_checkpoint();
-            let name = if app.new_sub_session_name.trim().is_empty() {
-                format!("Part {}", app.session.sub_sessions.len() + 1)
-            } else {
-                app.new_sub_session_name.trim().to_string()
-            };
-            let snap = app.session.capture_sub_session(name);
-            let id = snap.id;
-            app.session.sub_sessions.push(snap);
-            app.session.active_sub_session = Some(id);
-            app.new_sub_session_name.clear();
-        }
-    });
-}
-
 fn pick_and_add_session_file(app: &mut StageHostApp) {
     if let Some(path) = file_dialog::pick_open_file(
-        "Add Saved Session / Settings File",
-        "StageHost Presets (*.stagehost-settings.json, *.stagehost.json)",
-        "*.stagehost-settings.json;*.stagehost.json;*.json",
+        "Add Saved Config File",
+        "StageHost Config (*.stagehost.json, *.json)",
+        "*.stagehost.json;*.stagehost-settings.json;*.json",
     ) {
-        app.add_session_file_to_list(path);
+        app.import_and_activate_config_file(path);
     }
+}
+
+fn default_config_preset_filename(session_name: &str) -> String {
+    let trimmed = session_name.trim();
+    if trimmed.is_empty() || trimmed == "Untitled Session" {
+        return "rig.stagehost.json".to_string();
+    }
+    let safe_name: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{safe_name}.stagehost.json")
 }
 
 fn draw_session_list_general_menu(app: &mut StageHostApp, ui: &mut egui::Ui) {
-    if ui.button("Add File from Explorer...").clicked() {
+    if ui.button("Add Config File from Explorer...").clicked() {
         pick_and_add_session_file(app);
         ui.close();
     }
-    if ui.button("Save Current Setup as Preset...").clicked() {
-        let default_file = if app.session.name.trim().is_empty() {
-            "preset.stagehost-settings.json".to_string()
-        } else {
-            let safe_name: String = app
-                .session
-                .name
-                .trim()
-                .chars()
-                .map(|c| {
-                    if c.is_alphanumeric() || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            format!("{safe_name}.stagehost-settings.json")
-        };
+    if ui.button("Save Current Config to Preset List...").clicked() {
+        let default_file = default_config_preset_filename(&app.session.name);
         if let Some(path) = file_dialog::pick_save_file(
-            "Save Settings Preset to Session List",
+            "Save Config Preset",
             &default_file,
-            "StageHost All Settings (*.stagehost-settings.json)",
-            "*.stagehost-settings.json",
+            "StageHost Config (*.stagehost.json)",
+            "*.stagehost.json",
         ) {
             app.save_preset_and_add_to_session_list(path);
         }
         ui.close();
     }
-    if ui.button("Add Current Active File").clicked() {
-        app.add_current_session_to_setlist();
-        ui.close();
-    }
-    ui.separator();
-    if ui.button("Save Session List...").clicked() {
-        if let Some(path) = file_dialog::pick_save_file(
-            "Save StageHost Session List",
-            "session_list.stagelist.json",
-            "StageHost Set List (*.stagelist.json)",
-            "*.stagelist.json",
-        ) {
-            app.setlist_path_input = path.display().to_string();
-            app.save_setlist_to_disk();
-        }
-        ui.close();
-    }
-    if ui.button("Load Session List...").clicked() {
-        if let Some(path) = file_dialog::pick_open_file(
-            "Open StageHost Session List",
-            "StageHost Set List (*.stagelist.json)",
-            "*.stagelist.json;*.json",
-        ) {
-            app.setlist_path_input = path.display().to_string();
-            app.load_setlist_from_disk();
+    if ui.button("Add Current Active Config File").clicked() {
+        if app.session_path_input.trim().is_empty() {
+            let default_file = default_config_preset_filename(&app.session.name);
+            if let Some(path) = file_dialog::pick_save_file(
+                "Save Config Preset to Add to Config List",
+                &default_file,
+                "StageHost Config (*.stagehost.json)",
+                "*.stagehost.json",
+            ) {
+                app.save_preset_and_add_to_session_list(path);
+            }
+        } else {
+            app.add_current_session_to_setlist();
         }
         ui.close();
     }
@@ -846,7 +586,7 @@ fn draw_session_list_section(app: &mut StageHostApp, ui: &mut egui::Ui) {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("SESSION LIST")
+                    RichText::new("CONFIG LIST")
                         .small()
                         .strong()
                         .color(TEXT_PRIMARY),
@@ -854,7 +594,7 @@ fn draw_session_list_section(app: &mut StageHostApp, ui: &mut egui::Ui) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_sized([22.0, 18.0], egui::Button::new(RichText::new("+").strong()))
-                        .on_hover_text("Add saved session/settings file from Windows Explorer")
+                        .on_hover_text("Add saved config file from Windows Explorer")
                         .clicked()
                     {
                         pick_and_add_session_file(app);
@@ -885,7 +625,7 @@ fn draw_session_list_section(app: &mut StageHostApp, ui: &mut egui::Ui) {
                 ui.add_space(6.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new("No session files yet. Click '+' to add from Explorer.")
+                        RichText::new("No config presets yet. Click '+' to add from Explorer.")
                             .small()
                             .color(TEXT_MUTED),
                     )
@@ -970,7 +710,7 @@ fn draw_session_list_section(app: &mut StageHostApp, ui: &mut egui::Ui) {
                 row_resp.context_menu(|ui| {
                     ui.label(RichText::new(&entry.title).small().strong().color(ACCENT_AMBER));
                     ui.separator();
-                    if ui.button("Switch to This Session").clicked() {
+                    if ui.button("Switch to This Config").clicked() {
                         load_entry = Some(entry.id);
                         ui.close();
                     }
@@ -987,7 +727,7 @@ fn draw_session_list_section(app: &mut StageHostApp, ui: &mut egui::Ui) {
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button("Remove from Session List").clicked() {
+                    if ui.button("Remove from Config List").clicked() {
                         remove_entry = Some(entry.id);
                         ui.close();
                     }
@@ -1336,6 +1076,43 @@ pub fn draw_modals(app: &mut StageHostApp, ctx: &egui::Context) {
     draw_keybindings_modal(app, ctx);
     draw_add_plugin_modal(app, ctx);
     draw_unsaved_confirm_modal(app, ctx);
+    draw_config_loading_overlay(app, ctx);
+}
+
+fn draw_config_loading_overlay(app: &StageHostApp, ctx: &egui::Context) {
+    let Some(ref pending) = app.pending_ui_config_load else {
+        return;
+    };
+    egui::Area::new(egui::Id::unique("config_loading_overlay"))
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Foreground)
+        .interactable(true)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(24, 26, 32, 242))
+                .stroke(Stroke::new(1.5, ACCENT_AMBER))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(24, 16))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!("Loading config '{}'...", pending.label))
+                                    .size(15.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                RichText::new("Updating racks, plugins, and per-rack keybindings...")
+                                    .small()
+                                    .color(TEXT_SECONDARY),
+                            );
+                        });
+                    });
+                });
+        });
 }
 
 fn unsaved_confirm_viewport_id() -> egui::ViewportId {
@@ -1385,19 +1162,19 @@ fn draw_unsaved_confirm_modal(app: &mut StageHostApp, ctx: &egui::Context) {
         return;
     };
     let action_desc = match pending {
-        PendingSessionAction::NewSession => "starting a new session",
-        PendingSessionAction::LoadSession(_) => "loading another session",
-        PendingSessionAction::LoadSetListEntry(_) => "switching Session List preset",
+        PendingSessionAction::NewSession => "starting a new config",
+        PendingSessionAction::LoadSession(_) => "loading another config",
+        PendingSessionAction::LoadSetListEntry(_) => "switching Config List preset",
     };
     let prompt_text = format!(
-        "Session '{}' has unsaved changes before {action_desc}.",
-        app.session.name
+        "Config '{}' has unsaved changes before {action_desc}.",
+        app.active_session_config_filename()
     );
     let mut keep_open = true;
     let mut choice: Option<bool> = None;
 
     let builder = egui::ViewportBuilder::default()
-        .with_title("Unsaved Session Changes - StageHost")
+        .with_title("Unsaved Config Changes - StageHost")
         .with_inner_size([460.0, 155.0])
         .with_min_inner_size([380.0, 135.0])
         .with_resizable(false)
@@ -1514,7 +1291,7 @@ fn draw_settings_modal(app: &mut StageHostApp, ctx: &egui::Context) {
                         |ui| {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new("Settings auto-save to AppData/preferences.json")
+                                    RichText::new("Audio & App settings persist in AppData/preferences.json; active rig & keybinds in config.json")
                                         .small()
                                         .color(TEXT_MUTED),
                                 )
@@ -1667,7 +1444,9 @@ fn draw_driver_notes_panel(app: &mut StageHostApp, ui: &mut egui::Ui) {
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width().clamp(220.0, 420.0));
-            if let Some(ref err) = app.driver_notes_error {
+            if app.driver_notes_loading {
+                ui.label(RichText::new("Probing ASIO driver...").small().color(TEXT_MUTED));
+            } else if let Some(ref err) = app.driver_notes_error {
                 ui.label(RichText::new(err).small().color(AUDIO_RED));
             } else if let Some(ref notes) = app.cached_driver_notes {
                 ui.label(RichText::new(&notes.title).small().strong().color(TEXT_PRIMARY));
@@ -1790,23 +1569,10 @@ fn draw_settings_audio_page(app: &mut StageHostApp, ui: &mut egui::Ui) {
             });
         if selection_changed {
             app.cached_driver_notes = None;
+            app.driver_notes_loading = false;
             app.driver_notes_error = None;
             if app.show_driver_notes || parse_driver_selection(app.selected_audio_device.as_deref()).0 == AudioDriverBackend::Asio {
                 app.refresh_selected_driver_notes();
-                if let Some(ref notes) = app.cached_driver_notes {
-                    if !notes.supported_sample_rates.is_empty()
-                        && !notes.supported_sample_rates.contains(&app.selected_sample_rate)
-                    {
-                        app.selected_sample_rate = if notes.supported_sample_rates.contains(&48_000)
-                        {
-                            48_000
-                        } else if notes.supported_sample_rates.contains(&44_100) {
-                            44_100
-                        } else {
-                            notes.supported_sample_rates[0]
-                        };
-                    }
-                }
             }
             app.save_preferences();
         }
@@ -2465,22 +2231,12 @@ fn draw_plugin_folder_action_buttons(
 }
 
 fn draw_settings_general_page(app: &mut StageHostApp, ui: &mut egui::Ui) {
-    draw_settings_page_banner(ui, "General & Session Behavior");
+    draw_settings_page_banner(ui, "General & Config Behavior");
 
     if ui
         .checkbox(
             &mut app.auto_save_on_song_switch,
-            "Auto-save current session before switching Set List songs",
-        )
-        .changed()
-    {
-        app.save_preferences();
-    }
-    ui.add_space(6.0);
-    if ui
-        .checkbox(
-            &mut app.reopen_last_session,
-            "Reopen last saved session and set list on application startup",
+            "Auto-save current config before switching presets",
         )
         .changed()
     {
@@ -2507,7 +2263,7 @@ fn draw_settings_general_page(app: &mut StageHostApp, ui: &mut egui::Ui) {
                     name.to_string()
                 }
             })
-            .unwrap_or_else(|| "<None (Use Reopen Last Session / Default)>".to_string());
+            .unwrap_or_else(|| "<Last Active Config (Auto-Load)>".to_string());
 
         let mut next_path: Option<Option<PathBuf>> = None;
         ui.horizontal_wrapped(|ui| {
@@ -2518,7 +2274,7 @@ fn draw_settings_general_page(app: &mut StageHostApp, ui: &mut egui::Ui) {
                     if ui
                         .selectable_label(
                             app.startup_config_path.is_none(),
-                            "<None (Use Reopen Last Session / Default)>",
+                            "<Last Active Config (Auto-Load)>",
                         )
                         .clicked()
                     {
@@ -2644,33 +2400,33 @@ fn draw_settings_general_page(app: &mut StageHostApp, ui: &mut egui::Ui) {
     ui.add_space(14.0);
     draw_settings_page_banner(ui, "Configuration & Active Paths");
 
-    let config_dir = default_app_config_dir();
-    let session_str = app
+    let prefs_file = app_preferences_path();
+    let config_file = app_config_path();
+    let active_preset_str = app
         .last_saved_session_path
         .as_ref()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "<Unsaved session>".to_string());
-    let setlist_str = app
-        .last_saved_setlist_path
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "<Unsaved set list>".to_string());
+        .unwrap_or_else(|| config_file.display().to_string());
 
-    draw_setting_row(ui, "App Config Folder:", |ui| {
+    draw_setting_row(ui, "Audio & App Settings:", |ui| {
         ui.add(
             egui::Label::new(
-                RichText::new(config_dir.display().to_string())
+                RichText::new(prefs_file.display().to_string())
                     .small()
                     .color(TEXT_PRIMARY),
             )
             .wrap(),
         );
     });
-    draw_setting_row(ui, "Active Session File:", |ui| {
-        ui.add(egui::Label::new(RichText::new(session_str).small().color(TEXT_PRIMARY)).wrap());
-    });
-    draw_setting_row(ui, "Active Set List File:", |ui| {
-        ui.add(egui::Label::new(RichText::new(setlist_str).small().color(TEXT_PRIMARY)).wrap());
+    draw_setting_row(ui, "Active Rig Config:", |ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(active_preset_str)
+                    .small()
+                    .color(TEXT_PRIMARY),
+            )
+            .wrap(),
+        );
     });
     draw_setting_row(ui, "Windows Startup:", |ui| {
         let (startup_text, startup_color) = match &app.auto_run_registered_cmd {
@@ -2681,38 +2437,37 @@ fn draw_settings_general_page(app: &mut StageHostApp, ui: &mut egui::Ui) {
     });
 
     ui.add_space(12.0);
-    draw_settings_page_banner(ui, "Backup & Portable Settings File");
+    draw_settings_page_banner(ui, "Full App & Audio Settings Backup");
     ui.label(
-        RichText::new("Save all application settings (Audio/ASIO, plugin folders, scanned plugins, session racks, strip colors, routing cables, and set list) to a single file.")
+        RichText::new("Audio Engine & App settings stay in AppData/preferences.json across reinstalls and are NOT overwritten when switching Config files. Use backup below only if migrating PCs.")
             .small()
             .color(TEXT_SECONDARY),
     );
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        if ui.button("Save All Settings to File...").clicked() {
+        if ui.button("Export Full Backup...").clicked() {
             if let Some(path) = file_dialog::pick_save_file(
-                "Save All StageHost Settings",
+                "Export Full StageHost Backup",
                 "stagehost.stagehost-settings.json",
-                "StageHost All Settings (*.stagehost-settings.json)",
+                "StageHost Full Backup (*.stagehost-settings.json)",
                 "*.stagehost-settings.json",
             ) {
                 app.export_all_settings_file(&path);
             }
         }
-        if ui.button("Load All Settings from File...").clicked() {
+        if ui.button("Restore Full Backup...").clicked() {
             if let Some(path) = file_dialog::pick_open_file(
-                "Load All StageHost Settings",
-                "StageHost All Settings (*.stagehost-settings.json)",
+                "Restore Full StageHost Backup",
+                "StageHost Full Backup (*.stagehost-settings.json)",
                 "*.stagehost-settings.json;*.json",
             ) {
                 app.import_all_settings_file(&path);
             }
         }
-        if ui.button("Save Config Now").clicked() {
+        if ui.button("Save All Now").clicked() {
             app.capture_live_plugin_states();
-            app.save_preferences();
-            app.save_autosave_workspace();
-            app.set_status("Saved preferences and workspace autosave to AppData", false);
+            app.save_app_config();
+            app.set_status("Saved App settings (preferences.json) and active rig (config.json)", false);
         }
     });
 }
@@ -2721,10 +2476,7 @@ fn draw_settings_workspace_page(app: &mut StageHostApp, ui: &mut egui::Ui) {
     draw_settings_page_banner(ui, "Workspace Layout");
 
     if ui
-        .checkbox(
-            &mut app.show_left_pane,
-            "Show Left Pane (Set List, Sub-Sessions & Files)",
-        )
+        .checkbox(&mut app.show_left_pane, "Show Left Pane (Config List)")
         .changed()
     {
         app.save_preferences();
@@ -2743,7 +2495,7 @@ fn draw_settings_workspace_page(app: &mut StageHostApp, ui: &mut egui::Ui) {
     ui.add(
         egui::Label::new(
             RichText::new(format!(
-                "{} custom plugin/rack key binding(s) configured in current session",
+                "{} custom plugin/rack key binding(s) configured in current config",
                 app.session.key_bindings.len()
             ))
             .color(TEXT_SECONDARY),
@@ -2756,7 +2508,7 @@ fn draw_settings_workspace_page(app: &mut StageHostApp, ui: &mut egui::Ui) {
     }
 
     ui.add_space(12.0);
-    ui.label(RichText::new("Built-In Global Shortcuts (reserved):").color(TEXT_PRIMARY));
+    ui.label(RichText::new("Built-In Window Shortcuts (when focused):").color(TEXT_PRIMARY));
     ui.add_space(4.0);
     egui::Frame::new()
         .fill(BG_WELL)
@@ -2766,12 +2518,11 @@ fn draw_settings_workspace_page(app: &mut StageHostApp, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             for (key, desc) in [
-                ("Space / PageDown / Down", "Next Sub-Session or Song"),
-                ("PageUp / Up", "Previous Sub-Session or Song"),
-                ("Alt + 1..9", "Jump directly to Sub-Session 1..9"),
-                ("Escape", "Audio Panic (Reset DSP & Plugin Buffers)"),
-                ("Ctrl + S", "Save Current Session"),
-                ("Ctrl + Z / Ctrl + Y", "Undo / Redo Session Edit"),
+                ("PageDown", "Next Config List entry"),
+                ("PageUp", "Previous Config List entry"),
+                ("Escape", "Close open modal dialog"),
+                ("Ctrl + S", "Save Current Config"),
+                ("Ctrl + Z / Ctrl + Y", "Undo / Redo Edit"),
             ] {
                 draw_setting_row_custom(ui, 176.0, key, ACCENT_AMBER, true, |ui| {
                     ui.add(egui::Label::new(RichText::new(desc).color(TEXT_SECONDARY)).wrap());
@@ -3678,8 +3429,8 @@ fn describe_key_binding(app: &StageHostApp, action: &KeyBindingAction) -> (Strin
                         .and_then(|s| s.to_str())
                         .map(|s| s.to_string())
                 })
-                .unwrap_or_else(|| "<Missing Session File>".to_string());
-            (target, "Switch Session / Settings".to_string())
+                .unwrap_or_else(|| "<Missing Config File>".to_string());
+            (target, "Switch Config File".to_string())
         }
     }
 }
@@ -3740,7 +3491,8 @@ fn draw_keybindings_modal(app: &mut StageHostApp, ctx: &egui::Context) {
                                     app.keybind_draft_combo.display_label()
                                 )
                             } else {
-                                "Key bindings save automatically with Session & Autosave".to_string()
+                                "Key bindings save automatically to config.json (Ctrl+S saves external preset)"
+                                    .to_string()
                             };
                             ui.add(
                                 egui::Label::new(
@@ -4014,7 +3766,7 @@ fn draw_keybinding_creator(app: &mut StageHostApp, ui: &mut egui::Ui) {
     if app.session.racks.is_empty() && !app.keybind_draft_action.is_session_file_action() {
         if app.set_list.entries.is_empty() {
             ui.label(
-                RichText::new("Add a rack or add a saved file to Session List before creating key bindings.")
+                RichText::new("Add a rack or add a config file to Config List before creating key bindings.")
                     .small()
                     .color(TEXT_MUTED),
             );
@@ -4044,43 +3796,6 @@ fn draw_keybinding_creator(app: &mut StageHostApp, ui: &mut egui::Ui) {
         .and_then(|rid| app.session.racks.iter().find(|r| r.id == rid))
         .map(|r| r.name.clone())
         .unwrap_or_default();
-
-    let slots_in_rack: Vec<(Uuid, String)> = selected_rack_id
-        .and_then(|rid| app.session.racks.iter().find(|r| r.id == rid))
-        .map(|r| r.slots.iter().map(|s| (s.id, s.name.clone())).collect())
-        .unwrap_or_default();
-
-    let sends_in_rack: Vec<(Uuid, String)> = selected_rack_id
-        .and_then(|rid| app.session.racks.iter().find(|r| r.id == rid))
-        .map(|r| {
-            r.sends
-                .iter()
-                .map(|s| {
-                    let dst_name = app
-                        .session
-                        .racks
-                        .iter()
-                        .find(|dst| dst.id == s.target_rack_id)
-                        .map(|dst| dst.name.clone())
-                        .unwrap_or_else(|| "<Missing Rack>".to_string());
-                    (s.target_rack_id, dst_name)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if app
-        .keybind_draft_slot_id
-        .is_none_or(|sid| !slots_in_rack.iter().any(|(id, _)| *id == sid))
-    {
-        app.keybind_draft_slot_id = slots_in_rack.first().map(|(id, _)| *id);
-    }
-    if app
-        .keybind_draft_send_target_id
-        .is_none_or(|tid| !sends_in_rack.iter().any(|(id, _)| *id == tid))
-    {
-        app.keybind_draft_send_target_id = sends_in_rack.first().map(|(id, _)| *id);
-    }
 
     egui::Frame::new()
         .fill(BG_PANEL)
@@ -4146,10 +3861,10 @@ fn draw_keybinding_creator(app: &mut StageHostApp, ui: &mut egui::Ui) {
 
             if app.keybind_draft_action.is_session_file_action() {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Session File:").small().color(TEXT_MUTED));
+                    ui.label(RichText::new("Config File:").small().color(TEXT_MUTED));
                     if app.set_list.entries.is_empty() {
                         ui.label(
-                            RichText::new("Session List is empty. Add saved setting/session files in the left Session List panel.")
+                            RichText::new("Config List is empty. Add saved config files in the left Config List panel.")
                                 .small()
                                 .color(TEXT_MUTED),
                         );
@@ -4166,14 +3881,8 @@ fn draw_keybinding_creator(app: &mut StageHostApp, ui: &mut egui::Ui) {
                             .width(240.0)
                             .show_ui(ui, |ui| {
                                 for e in &app.set_list.entries {
-                                    let kind = if is_settings_bundle_path(&e.session_path) {
-                                        "Settings"
-                                    } else {
-                                        "Session"
-                                    };
-                                    let text = format!("{} [{}]", e.title, kind);
                                     if ui
-                                        .selectable_label(e.id == sel_eid, text)
+                                        .selectable_label(e.id == sel_eid, &e.title)
                                         .on_hover_text(e.session_path.display().to_string())
                                         .clicked()
                                     {
@@ -4204,6 +3913,44 @@ fn draw_keybinding_creator(app: &mut StageHostApp, ui: &mut egui::Ui) {
                 });
             }
 
+            // Recompute slot/send targets from the post-combobox rack ID so switching
+            // to an empty rack within the same frame cannot leave stale lists.
+            let active_rack = app
+                .keybind_draft_rack_id
+                .and_then(|rid| app.session.racks.iter().find(|r| r.id == rid));
+            let slots_in_rack: Vec<(Uuid, String)> = active_rack
+                .map(|r| r.slots.iter().map(|s| (s.id, s.name.clone())).collect())
+                .unwrap_or_default();
+            let sends_in_rack: Vec<(Uuid, String)> = active_rack
+                .map(|r| {
+                    r.sends
+                        .iter()
+                        .map(|s| {
+                            let dst_name = app
+                                .session
+                                .racks
+                                .iter()
+                                .find(|dst| dst.id == s.target_rack_id)
+                                .map(|dst| dst.name.clone())
+                                .unwrap_or_else(|| "<Missing Rack>".to_string());
+                            (s.target_rack_id, dst_name)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if app
+                .keybind_draft_slot_id
+                .is_none_or(|sid| !slots_in_rack.iter().any(|(id, _)| *id == sid))
+            {
+                app.keybind_draft_slot_id = slots_in_rack.first().map(|(id, _)| *id);
+            }
+            if app
+                .keybind_draft_send_target_id
+                .is_none_or(|tid| !sends_in_rack.iter().any(|(id, _)| *id == tid))
+            {
+                app.keybind_draft_send_target_id = sends_in_rack.first().map(|(id, _)| *id);
+            }
+
             if app.keybind_draft_action.is_slot_action() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Plugin:").small().color(TEXT_MUTED));
@@ -4213,8 +3960,7 @@ fn draw_keybinding_creator(app: &mut StageHostApp, ui: &mut egui::Ui) {
                                 .small()
                                 .color(TEXT_MUTED),
                         );
-                    } else {
-                        let sel_slot_id = app.keybind_draft_slot_id.expect("slot exists");
+                    } else if let Some(sel_slot_id) = app.keybind_draft_slot_id {
                         let sel_slot_name = slots_in_rack
                             .iter()
                             .find(|(id, _)| *id == sel_slot_id)
@@ -4305,8 +4051,7 @@ fn draw_keybinding_creator(app: &mut StageHostApp, ui: &mut egui::Ui) {
                                 .small()
                                 .color(TEXT_MUTED),
                         );
-                    } else {
-                        let sel_tid = app.keybind_draft_send_target_id.expect("send target exists");
+                    } else if let Some(sel_tid) = app.keybind_draft_send_target_id {
                         let sel_tname = sends_in_rack
                             .iter()
                             .find(|(id, _)| *id == sel_tid)

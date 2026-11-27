@@ -608,26 +608,16 @@ impl Vst2Shared {
         }
         let flags = unsafe { (*self.effect).flags };
         if (flags & EFF_FLAGS_PROGRAM_CHUNKS) != 0 {
-            let rc = unsafe {
+            // `save_state` always persists bank chunks (`index = 0`); avoid re-dispatching the
+            // same bank bytes with preset `index = 1` because valid plugins may return `0`.
+            unsafe {
                 self.dispatch(
                     EFF_SET_CHUNK,
                     0,
                     data.len() as isize,
                     data.as_ptr() as *mut c_void,
                     0.0,
-                )
-            };
-            if rc == 0 {
-                // Retry with preset-level chunk flag `index = 1` when bank flag `0` returns 0.
-                unsafe {
-                    self.dispatch(
-                        EFF_SET_CHUNK,
-                        1,
-                        data.len() as isize,
-                        data.as_ptr() as *mut c_void,
-                        0.0,
-                    );
-                }
+                );
             }
             return Ok(());
         }
@@ -875,6 +865,19 @@ impl AudioPluginInstance for Vst2PluginInstance {
     fn latency_samples(&self) -> u32 {
         unsafe { (*self.shared.effect).initial_delay.max(0) as u32 }
     }
+
+    fn reset_dsp(&mut self) {
+        if !self.shared.active.load(Ordering::Acquire) {
+            return;
+        }
+        unsafe {
+            if self.shared.processing.load(Ordering::Acquire) {
+                self.shared.dispatch(EFF_STOP_PROCESS, 0, 0, ptr::null_mut(), 0.0);
+            }
+            self.shared.dispatch(EFF_START_PROCESS, 0, 0, ptr::null_mut(), 0.0);
+            self.shared.processing.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl PluginUiHandle for Vst2UiHandle {
@@ -911,6 +914,14 @@ impl PluginUiHandle for Vst2UiHandle {
                 self.shared.dispatch(EFF_EDIT_CLOSE, 0, 0, ptr::null_mut(), 0.0);
             }
             self.editor_open = false;
+        }
+    }
+
+    fn idle(&mut self) {
+        if self.editor_open {
+            unsafe {
+                self.shared.dispatch(EFF_EDIT_IDLE, 0, 0, ptr::null_mut(), 0.0);
+            }
         }
     }
 

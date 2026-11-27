@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use audio_core::engine::parse_driver_selection;
 use audio_core::{
-    AudioDeviceInfo, AudioEngine, AudioTelemetry, DriverNotes, EngineCommand, LiveRack,
-    LiveSessionParams, LiveSlot, StageTuner,
+    AudioDeviceInfo, AudioDriverBackend, AudioEngine, AudioTelemetry, DriverNotes, EngineCommand,
+    LiveRack, LiveSessionParams, LiveSlot, StageTuner,
 };
 use eframe::egui;
 use plugin_host::{
@@ -15,9 +16,9 @@ use plugin_host::{
 use session_core::{
     decode_base64, default_app_config_dir, encode_base64, load_host_preferences, load_json_file,
     load_session, load_set_list, save_host_preferences, save_json_file, save_session,
-    save_set_list, BuiltInEffectKind, HostPreferences, InputChannelMode, KeyBindingAction,
-    KeyBindingConfig, KeyComboSpec, PluginFolderEntry, PluginKind, PluginSlotConfig, SessionConfig,
-    SessionHistory, SetList, SetListEntry,
+    BuiltInEffectKind, HostPreferences, InputChannelMode, KeyBindingAction, KeyBindingConfig,
+    KeyComboSpec, PluginFolderEntry, PluginKind, PluginSlotConfig, SessionConfig, SessionHistory,
+    SetList, SetListEntry,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -86,7 +87,7 @@ impl KeybindDraftAction {
             Self::ToggleMultiRackMute => "Toggle Selected Racks Mute",
             Self::ToggleMultiRackSolo => "Toggle Selected Racks Solo",
             Self::ToggleMultiRackEnabled => "Toggle Selected Racks Enable",
-            Self::LoadSessionFile => "Switch Session / Settings File",
+            Self::LoadSessionFile => "Switch Config File",
         }
     }
 
@@ -134,6 +135,21 @@ pub enum PendingSessionAction {
     LoadSetListEntry(Uuid),
 }
 
+#[derive(Debug, Clone)]
+pub enum UiConfigLoadTarget {
+    SetListEntry(Uuid),
+    Path(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingUiConfigLoad {
+    pub target: UiConfigLoadTarget,
+    pub label: String,
+    pub painted_loading_frame: bool,
+}
+
+type DriverProbeResult = (Option<String>, Result<DriverNotes, String>);
+
 pub struct StageHostApp {
     pub audio_engine: AudioEngine,
     pub session: SessionConfig,
@@ -141,7 +157,6 @@ pub struct StageHostApp {
     pub set_list: SetList,
     pub active_setlist_entry_id: Option<Uuid>,
     pub session_path_input: String,
-    pub setlist_path_input: String,
 
     pub available_audio_devices: Vec<AudioDeviceInfo>,
     pub selected_audio_device: Option<String>,
@@ -151,7 +166,9 @@ pub struct StageHostApp {
     pub asio_output_channel: usize,
     pub show_driver_notes: bool,
     pub cached_driver_notes: Option<DriverNotes>,
+    pub driver_notes_loading: bool,
     pub driver_notes_error: Option<String>,
+    driver_probe_rx: Option<Receiver<DriverProbeResult>>,
     pub input_enabled: bool,
     pub input_gain_db: f32,
     pub input_mode: InputChannelMode,
@@ -217,7 +234,6 @@ pub struct StageHostApp {
     pub cable_drag_source: Option<Uuid>,
     pub rack_drag_source: Option<Uuid>,
     pub slot_drag_source: Option<(Uuid, usize)>,
-    pub new_sub_session_name: String,
     pub new_rack_name: String,
 
     pub slot_param_catalog: HashMap<Uuid, Vec<PluginParamInfo>>,
@@ -238,28 +254,119 @@ pub struct StageHostApp {
     ui_visible_sent: bool,
     input_capture_sent: bool,
     autosave_pending_since: Option<Instant>,
+    pending_open_editor: Option<(Uuid, Uuid, String)>,
+    pub pending_ui_config_load: Option<PendingUiConfigLoad>,
     pub(crate) browser_catalog_dirty: bool,
     pub(crate) browser_catalog_cache: Vec<panels::PluginBrowserItem>,
     pub(crate) browser_vendors_cache: Vec<(String, usize)>,
 }
 
-fn load_startup_preferences() -> (HostPreferences, Option<AppSettingsBundle>, bool) {
-    let prefs_file = default_app_config_dir().join("preferences.json");
-    let portable_bundle = portable_settings_path()
-        .filter(|p| !prefs_file.exists() && p.is_file())
+pub fn app_preferences_path() -> PathBuf {
+    default_app_config_dir().join("preferences.json")
+}
+
+pub fn app_config_path() -> PathBuf {
+    default_app_config_dir().join("config.json")
+}
+
+fn load_rig_config_only(path: &Path) -> Option<SessionConfig> {
+    if !path.is_file() {
+        return None;
+    }
+    if let Ok(bundle) = load_json_file::<AppSettingsBundle>(path) {
+        return Some(bundle.active_session);
+    }
+    load_session(path).ok()
+}
+
+fn load_startup_bundle() -> (AppSettingsBundle, bool, bool) {
+    let cfg_dir = default_app_config_dir();
+    let prefs_file = app_preferences_path();
+    let config_file = app_config_path();
+    let autosave_sess = cfg_dir.join("autosave_session.stagehost.json");
+    let autosave_sl = cfg_dir.join("autosave_setlist.stagelist.json");
+
+    let portable = portable_settings_path()
+        .filter(|p| p.is_file())
         .and_then(|p| load_json_file::<AppSettingsBundle>(&p).ok());
-    let has_saved_prefs = prefs_file.is_file() || portable_bundle.is_some();
-    let prefs = if let Some(ref bundle) = portable_bundle {
-        bundle.preferences.clone()
+    let unified_cfg_bundle = config_file
+        .is_file()
+        .then(|| load_json_file::<AppSettingsBundle>(&config_file).ok())
+        .flatten();
+
+    // Global App & Audio Engine preferences persist independently in `preferences.json`
+    // across reinstalls until the AppData settings folder is explicitly wiped.
+    let (mut prefs, has_saved_prefs) = if prefs_file.is_file() {
+        (load_host_preferences(&prefs_file).unwrap_or_default(), true)
+    } else if let Some(ref bundle) = unified_cfg_bundle {
+        (bundle.preferences.clone(), true)
+    } else if let Some(ref bundle) = portable {
+        (bundle.preferences.clone(), true)
     } else {
-        load_host_preferences(&prefs_file).unwrap_or_default()
+        (HostPreferences::default(), false)
     };
-    (prefs, portable_bundle, has_saved_prefs)
+    prefs.reopen_last_session = true;
+
+    let set_list = if !prefs.config_list.entries.is_empty() {
+        prefs.config_list.clone()
+    } else if let Some(bundle) = unified_cfg_bundle.as_ref().filter(|b| !b.set_list.entries.is_empty()) {
+        bundle.set_list.clone()
+    } else if let Some(bundle) = portable.as_ref().filter(|b| !b.set_list.entries.is_empty()) {
+        bundle.set_list.clone()
+    } else if is_first_path_newer_or_only(&autosave_sl, prefs.last_setlist_path.as_ref())
+        && autosave_sl.is_file()
+    {
+        load_set_list(&autosave_sl).unwrap_or_default()
+    } else if let Some(sl) = prefs
+        .last_setlist_path
+        .as_ref()
+        .filter(|p| p.is_file())
+        .and_then(|p| load_set_list(p).ok())
+    {
+        sl
+    } else if autosave_sl.is_file() {
+        load_set_list(&autosave_sl).unwrap_or_default()
+    } else {
+        SetList::default()
+    };
+
+    // Always auto-load the active rig config (`config.json` / `last_session_path`) on startup;
+    // users can still clear racks intentionally via `File -> New Config`.
+    let active_session = if is_first_path_newer_or_only(&config_file, prefs.last_session_path.as_ref()) {
+        load_rig_config_only(&config_file)
+    } else {
+        None
+    }
+    .or_else(|| {
+        prefs
+            .last_session_path
+            .as_deref()
+            .and_then(load_rig_config_only)
+    })
+    .or_else(|| load_rig_config_only(&config_file))
+    .or_else(|| load_rig_config_only(&autosave_sess))
+    .or_else(|| portable.as_ref().map(|b| b.active_session.clone()))
+    .unwrap_or_default();
+
+    let scanned_plugins = portable
+        .map(|b| b.scanned_plugins)
+        .unwrap_or_default();
+
+    let bundle = AppSettingsBundle {
+        schema_version: 1,
+        preferences: prefs,
+        scanned_plugins,
+        active_session,
+        set_list,
+    };
+    let needs_initial_split_save =
+        has_saved_prefs && (!prefs_file.is_file() || !config_file.is_file());
+    (bundle, has_saved_prefs, !needs_initial_split_save)
 }
 
 /// Returns whether launching via Windows Startup (`--autostart`) should stay in the system tray.
 pub fn should_autostart_to_tray() -> bool {
-    load_startup_preferences().0.start_in_tray_on_autostart
+    load_startup_bundle().0.preferences.start_in_tray_on_autostart
 }
 
 impl StageHostApp {
@@ -277,7 +384,8 @@ impl StageHostApp {
             theme::configure_studio_theme(&cc.egui_ctx);
         }
 
-        let (prefs, portable_bundle, has_saved_prefs) = load_startup_preferences();
+        let (mut startup_bundle, has_saved_prefs, came_from_config_file) = load_startup_bundle();
+        let prefs = &startup_bundle.preferences;
         let plugin_folders: Vec<PluginFolderEntry> = if !prefs.plugin_folders.is_empty() {
             prefs.plugin_folders.clone()
         } else if !prefs.plugin_search_paths.is_empty() {
@@ -300,11 +408,10 @@ impl StageHostApp {
             .collect();
 
         let cache_file = default_app_config_dir().join("plugin_cache.json");
-        let cached_plugins = if let Some(ref bundle) = portable_bundle {
-            bundle.scanned_plugins.clone()
-        } else {
-            load_json_file::<Vec<PluginDescriptor>>(&cache_file).unwrap_or_default()
-        };
+        let cached_plugins = load_json_file::<Vec<PluginDescriptor>>(&cache_file)
+            .ok()
+            .filter(|list| !list.is_empty())
+            .unwrap_or_else(|| std::mem::take(&mut startup_bundle.scanned_plugins));
         let auto_run_registered_cmd = autostart::registered_auto_run_command().unwrap_or(None);
 
         let ui_ctx = cc.map(|c| c.egui_ctx.clone());
@@ -313,20 +420,15 @@ impl StageHostApp {
 
         let mut app = Self {
             audio_engine: AudioEngine::new(),
-            session: SessionConfig::default(),
+            session: startup_bundle.active_session,
             history: SessionHistory::default(),
-            set_list: SetList::default(),
+            set_list: startup_bundle.set_list,
             active_setlist_entry_id: None,
             session_path_input: prefs
                 .last_session_path
                 .as_ref()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "session.stagehost.json".to_string()),
-            setlist_path_input: prefs
-                .last_setlist_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "setlist.stagelist.json".to_string()),
+                .unwrap_or_default(),
             available_audio_devices: Vec::new(),
             selected_audio_device: prefs.output_device.clone(),
             available_input_devices: Vec::new(),
@@ -335,7 +437,9 @@ impl StageHostApp {
             asio_output_channel: prefs.asio_output_channel,
             show_driver_notes: false,
             cached_driver_notes: None,
+            driver_notes_loading: false,
             driver_notes_error: None,
+            driver_probe_rx: None,
             input_enabled: prefs.input_enabled,
             input_gain_db: prefs.input_gain_db,
             input_mode: prefs.input_mode,
@@ -407,7 +511,6 @@ impl StageHostApp {
             cable_drag_source: None,
             rack_drag_source: None,
             slot_drag_source: None,
-            new_sub_session_name: String::new(),
             new_rack_name: String::new(),
             slot_param_catalog: HashMap::new(),
             expanded_param_slots: HashSet::new(),
@@ -427,90 +530,26 @@ impl StageHostApp {
             ui_visible_sent: !start_in_tray,
             input_capture_sent: true,
             autosave_pending_since: None,
+            pending_open_editor: None,
+            pending_ui_config_load: None,
             browser_catalog_dirty: true,
             browser_catalog_cache: Vec::new(),
             browser_vendors_cache: Vec::new(),
         };
 
-        if let Some(bundle) = portable_bundle {
-            app.set_list = bundle.set_list;
-            app.session = bundle.active_session;
-        } else {
-            // Always load persisted Session List entries regardless of `reopen_last_session`,
-            // preferring the newer autosave list over an older manual list path.
-            let autosave_sl = default_app_config_dir().join("autosave_setlist.stagelist.json");
-            let use_autosave_sl =
-                is_first_path_newer_or_only(&autosave_sl, prefs.last_setlist_path.as_ref());
-            let mut loaded_setlist = false;
-            if use_autosave_sl && autosave_sl.is_file() {
-                if let Ok(loaded) = load_set_list(&autosave_sl) {
-                    app.set_list = loaded;
-                    loaded_setlist = true;
-                }
-            }
-            if !loaded_setlist {
-                if let Some(ref sl_path) = prefs.last_setlist_path {
-                    if sl_path.is_file() {
-                        if let Ok(loaded) = load_set_list(sl_path) {
-                            app.set_list = loaded;
-                            loaded_setlist = true;
-                        }
-                    }
-                }
-            }
-            if !loaded_setlist && autosave_sl.is_file() {
-                if let Ok(loaded) = load_set_list(&autosave_sl) {
-                    app.set_list = loaded;
-                }
-            }
-
-            let autosave_sess = default_app_config_dir().join("autosave_session.stagehost.json");
-            let loaded_startup_override = app.load_startup_config_from_preferences(&autosave_sess);
-
-            if !loaded_startup_override {
-                if prefs.reopen_last_session {
-                    let use_autosave_over_last = is_first_path_newer_or_only(
-                        &autosave_sess,
-                        prefs.last_session_path.as_ref(),
-                    );
-
-                    let mut loaded_session = false;
-                    if use_autosave_over_last && autosave_sess.is_file() {
-                        if let Ok(loaded) = load_session(&autosave_sess) {
-                            app.session = loaded;
-                            loaded_session = true;
-                        }
-                    }
-                    if !loaded_session {
-                        if let Some(ref s_path) = prefs.last_session_path {
-                            if s_path.is_file() {
-                                if let Ok(loaded) = load_session(s_path) {
-                                    app.session = loaded;
-                                    loaded_session = true;
-                                } else if let Ok(bundle) = load_json_file::<AppSettingsBundle>(s_path) {
-                                    app.session = bundle.active_session;
-                                    loaded_session = true;
-                                }
-                            }
-                        }
-                    }
-                    if !loaded_session && autosave_sess.is_file() {
-                        if let Ok(loaded) = load_session(&autosave_sess) {
-                            app.session = loaded;
-                        }
-                    }
-                } else if autosave_sess.is_file() {
-                    if let Ok(saved_sess) = load_session(&autosave_sess) {
-                        let switch_binds: Vec<KeyBindingConfig> = saved_sess
-                            .key_bindings
-                            .into_iter()
-                            .filter(|b| matches!(b.action, KeyBindingAction::LoadSessionFile { .. }))
-                            .collect();
-                        app.preserve_session_switch_key_bindings(switch_binds);
-                    }
-                }
-            }
+        let legacy_autosave_sess = default_app_config_dir().join("autosave_session.stagehost.json");
+        let loaded_startup_override = app.load_startup_config_from_preferences(&legacy_autosave_sess);
+        if !loaded_startup_override
+            && app
+                .last_saved_session_path
+                .as_ref()
+                .is_some_and(|p| !p.is_file())
+        {
+            app.last_saved_session_path = None;
+            app.session_path_input.clear();
         }
+        app.tuner
+            .set_sample_rate(app.selected_sample_rate.max(8_000) as f64);
 
         app.prune_missing_session_list_entries();
         app.normalize_session_list_titles();
@@ -526,18 +565,13 @@ impl StageHostApp {
             .map(|e| e.id)
         {
             app.active_setlist_entry_id = Some(matched_id);
-        } else if let Some(ref last_path) = prefs.last_session_path {
+        } else if let Some(ref last_path) = app.last_saved_session_path {
             if app.startup_config_path.is_none() {
                 app.session_path_input = last_path.display().to_string();
-                if let Some(matched) = app
-                    .set_list
-                    .entries
-                    .iter()
-                    .find(|e| &e.session_path == last_path)
-                {
-                    app.active_setlist_entry_id = Some(matched.id);
-                }
             }
+        }
+        if !came_from_config_file && has_saved_prefs && !cfg!(test) {
+            app.save_app_config();
         }
         app.saved_session_baseline = app.session.clone();
         app.refresh_devices_with_defaults(!has_saved_prefs);
@@ -588,6 +622,7 @@ impl StageHostApp {
             startup_config_path: self.startup_config_path.clone(),
             last_session_path: self.last_saved_session_path.clone(),
             last_setlist_path: self.last_saved_setlist_path.clone(),
+            config_list: self.set_list.clone(),
         }
     }
 
@@ -595,6 +630,48 @@ impl StageHostApp {
         self.startup_config_path = path;
         if !cfg!(test) {
             self.save_preferences();
+        }
+    }
+
+    fn apply_preferences_fields(&mut self, p: &HostPreferences, update_paths: bool) {
+        self.selected_audio_device = p.output_device.clone();
+        self.selected_input_device = p.input_device.clone();
+        self.asio_input_channel = p.asio_input_channel;
+        self.asio_output_channel = p.asio_output_channel;
+        self.input_enabled = p.input_enabled;
+        self.input_gain_db = p.input_gain_db;
+        self.input_mode = p.input_mode;
+        self.selected_sample_rate = p.sample_rate.max(8_000);
+        self.selected_buffer_frames = p.buffer_frames.max(64);
+        self.plugin_folders = if !p.plugin_folders.is_empty() {
+            p.plugin_folders.clone()
+        } else {
+            p.plugin_search_paths
+                .iter()
+                .cloned()
+                .map(|path| PluginFolderEntry { path, enabled: true })
+                .collect()
+        };
+        self.plugin_search_paths = self
+            .plugin_folders
+            .iter()
+            .filter(|e| e.enabled)
+            .map(|e| e.path.clone())
+            .collect();
+        self.rescan_plugins_on_startup = p.rescan_plugins_on_startup;
+        self.start_output_muted = p.start_output_muted;
+        self.reopen_last_session = p.reopen_last_session;
+        self.close_to_tray = p.close_to_tray;
+        self.start_in_tray_on_autostart = p.start_in_tray_on_autostart;
+        self.show_left_pane = p.show_left_pane;
+        self.show_io_strip = p.show_io_strip;
+        self.auto_save_on_song_switch = p.auto_save_on_song_switch;
+        self.tuner_enabled = p.tuner_enabled;
+        self.selected_rack_id = p.selected_rack_id;
+        if update_paths {
+            self.startup_config_path = p.startup_config_path.clone();
+            self.last_saved_session_path = p.last_session_path.clone();
+            self.last_saved_setlist_path = p.last_setlist_path.clone();
         }
     }
 
@@ -610,20 +687,8 @@ impl StageHostApp {
             return false;
         }
 
-        let loaded_session = if is_settings_bundle_path(&startup_path) {
-            load_json_file::<AppSettingsBundle>(&startup_path)
-                .ok()
-                .map(|b| b.active_session)
-                .or_else(|| load_session(&startup_path).ok())
-        } else {
-            load_session(&startup_path).ok().or_else(|| {
-                load_json_file::<AppSettingsBundle>(&startup_path)
-                    .ok()
-                    .map(|b| b.active_session)
-            })
-        };
-
-        let Some(sess) = loaded_session else {
+        let existing_switch_binds = self.take_session_switch_key_bindings();
+        let Some(sess) = load_rig_config_only(&startup_path) else {
             warn!(
                 "Failed to parse startup config file: {}",
                 startup_path.display()
@@ -631,6 +696,8 @@ impl StageHostApp {
             return false;
         };
 
+        // Keep global Audio Engine & App preferences from `preferences.json`;
+        // startup config files only supply racks, slot states, and per-rack keybindings.
         self.session = sess;
         if self
             .selected_rack_id
@@ -640,11 +707,12 @@ impl StageHostApp {
         }
         self.selected_rack_ids = self.selected_rack_id.into_iter().collect();
         self.session_path_input = startup_path.display().to_string();
-        self.last_saved_session_path = Some(startup_path.clone());
+        self.last_saved_session_path = Some(startup_path);
 
+        self.preserve_session_switch_key_bindings(existing_switch_binds);
         if autosave_sess_path.is_file() {
-            if let Ok(saved_sess) = load_session(autosave_sess_path) {
-                let switch_binds: Vec<KeyBindingConfig> = saved_sess
+            if let Some(prev) = load_rig_config_only(autosave_sess_path) {
+                let switch_binds: Vec<KeyBindingConfig> = prev
                     .key_bindings
                     .into_iter()
                     .filter(|b| matches!(b.action, KeyBindingAction::LoadSessionFile { .. }))
@@ -655,53 +723,82 @@ impl StageHostApp {
         true
     }
 
-    pub fn save_preferences(&self) {
-        let prefs = self.build_host_preferences();
-        let path = default_app_config_dir().join("preferences.json");
-        if let Err(err) = save_host_preferences(&path, &prefs) {
-            warn!("Failed to save host preferences: {err}");
+    pub fn build_unified_config_bundle(&self, include_config_list: bool) -> AppSettingsBundle {
+        AppSettingsBundle {
+            schema_version: 1,
+            preferences: self.build_host_preferences(),
+            scanned_plugins: Vec::new(),
+            active_session: self.session.clone(),
+            set_list: if include_config_list {
+                self.set_list.clone()
+            } else {
+                SetList::default()
+            },
         }
     }
 
+    /// Persists persistent App & Audio Engine preferences (plus Config List) to
+    /// `%APPDATA%\StageHostRS\preferences.json`.
+    pub fn save_preferences(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let path = app_preferences_path();
+        let prefs = self.build_host_preferences();
+        if let Err(err) = save_host_preferences(&path, &prefs) {
+            warn!("Failed to save host preferences to {}: {err}", path.display());
+        }
+    }
+
+    /// Persists the active rig state (`racks + plugin states + keybinds`) to `%APPDATA%\StageHostRS\config.json`
+    /// and syncs `preferences.json`.
+    pub fn save_app_config(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let cfg_path = app_config_path();
+        if let Err(err) = save_session(&cfg_path, &self.session) {
+            warn!("Failed to save active rig config to {}: {err}", cfg_path.display());
+        }
+        self.save_preferences();
+    }
+
     pub fn save_autosave_workspace(&self) {
-        let cfg_dir = default_app_config_dir();
-        if let Err(err) = save_session(&cfg_dir.join("autosave_session.stagehost.json"), &self.session) {
-            warn!("Failed to autosave session: {err}");
-        }
-        if let Err(err) = save_set_list(&cfg_dir.join("autosave_setlist.stagelist.json"), &self.set_list) {
-            warn!("Failed to autosave set list: {err}");
-        }
+        self.save_app_config();
     }
 
     pub fn export_all_settings_file(&mut self, path: &Path) {
         self.capture_live_plugin_states();
-        let bundle = AppSettingsBundle {
-            schema_version: 1,
-            preferences: self.build_host_preferences(),
-            scanned_plugins: self.scanned_plugins.clone(),
-            active_session: self.session.clone(),
-            set_list: self.set_list.clone(),
-        };
+        let mut bundle = self.build_unified_config_bundle(true);
+        bundle.scanned_plugins = self.scanned_plugins.clone();
         match save_json_file(path, &bundle) {
             Ok(()) => {
-                self.save_preferences();
-                self.save_autosave_workspace();
-                self.set_status(format!("Saved all app settings to {}", path.display()), false);
+                self.save_app_config();
+                self.set_status(format!("Exported full app backup to {}", path.display()), false);
             }
-            Err(err) => self.set_status(format!("Failed to save settings file: {err}"), true),
+            Err(err) => self.set_status(format!("Failed to export backup file: {err}"), true),
         }
     }
 
     pub fn import_all_settings_file(&mut self, path: &Path) {
-        let bundle = match load_json_file::<AppSettingsBundle>(path) {
-            Ok(b) => b,
-            Err(err) => {
-                self.set_status(format!("Failed to load settings file: {err}"), true);
-                return;
+        match load_json_file::<AppSettingsBundle>(path) {
+            Ok(bundle) => {
+                self.apply_settings_bundle(bundle, false, true);
+                self.set_status(format!("Restored full app settings from {}", path.display()), false);
             }
-        };
-        self.apply_settings_bundle(bundle, false, true);
-        self.set_status(format!("Loaded all app settings from {}", path.display()), false);
+            Err(err) => self.set_status(format!("Failed to load backup file: {err}"), true),
+        }
+    }
+
+    fn reset_loaded_config_caches(&mut self) {
+        self.close_all_editors();
+        self.slot_ui_handles.clear();
+        self.slot_param_catalog.clear();
+        self.slot_latencies.clear();
+        self.slot_sidechain_caps.clear();
+        self.expanded_param_slots.clear();
+        self.expanded_sidechain_slots.clear();
+        self.history = SessionHistory::default();
     }
 
     pub fn apply_settings_bundle(
@@ -721,43 +818,14 @@ impl StageHostApp {
                 || self.selected_buffer_frames != p.buffer_frames.max(64));
 
         if apply_global_preferences {
-            self.selected_audio_device = p.output_device.clone();
-            self.selected_input_device = p.input_device.clone();
-            self.asio_input_channel = p.asio_input_channel;
-            self.asio_output_channel = p.asio_output_channel;
-            self.input_enabled = p.input_enabled;
-            self.input_gain_db = p.input_gain_db;
-            self.input_mode = p.input_mode;
-            self.selected_sample_rate = p.sample_rate.max(8_000);
-            self.selected_buffer_frames = p.buffer_frames.max(64);
-            self.plugin_folders = if !p.plugin_folders.is_empty() {
-                p.plugin_folders.clone()
-            } else {
-                p.plugin_search_paths
-                    .iter()
-                    .cloned()
-                    .map(|path| PluginFolderEntry { path, enabled: true })
-                    .collect()
-            };
-            self.plugin_search_paths = self
-                .plugin_folders
-                .iter()
-                .filter(|e| e.enabled)
-                .map(|e| e.path.clone())
-                .collect();
-            self.rescan_plugins_on_startup = p.rescan_plugins_on_startup;
-            self.start_output_muted = p.start_output_muted;
-            self.reopen_last_session = p.reopen_last_session;
-            self.close_to_tray = p.close_to_tray;
-            self.start_in_tray_on_autostart = p.start_in_tray_on_autostart;
-            self.show_left_pane = p.show_left_pane;
-            self.show_io_strip = p.show_io_strip;
-            self.auto_save_on_song_switch = p.auto_save_on_song_switch;
-            self.tuner_enabled = p.tuner_enabled;
-            self.selected_rack_id = p.selected_rack_id;
-            self.startup_config_path = p.startup_config_path.clone();
-            self.last_saved_session_path = p.last_session_path.clone();
-            self.last_saved_setlist_path = p.last_setlist_path.clone();
+            self.apply_preferences_fields(p, !preserve_session_list);
+            self.session_path_input = self
+                .last_saved_session_path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default();
+            self.tuner
+                .set_sample_rate(self.selected_sample_rate.max(8_000) as f64);
 
             if !bundle.scanned_plugins.is_empty() {
                 self.scanned_plugins = bundle.scanned_plugins;
@@ -768,8 +836,7 @@ impl StageHostApp {
                 }
             }
         }
-        self.close_all_editors();
-        self.slot_ui_handles.clear();
+        self.reset_loaded_config_caches();
         self.session = bundle.active_session;
         if self
             .selected_rack_id
@@ -780,16 +847,36 @@ impl StageHostApp {
         self.selected_rack_ids = self.selected_rack_id.into_iter().collect();
         self.preserve_session_switch_key_bindings(preserved_switch_binds);
         if !preserve_session_list {
-            self.set_list = bundle.set_list;
-            self.normalize_session_list_titles();
+            let restored_list = if !bundle.set_list.entries.is_empty() {
+                Some(bundle.set_list)
+            } else if !bundle.preferences.config_list.entries.is_empty() {
+                Some(bundle.preferences.config_list)
+            } else {
+                None
+            };
+            if let Some(list) = restored_list {
+                self.set_list = list;
+                self.normalize_session_list_titles();
+            }
+            self.active_setlist_entry_id = self.last_saved_session_path.as_ref().and_then(|p| {
+                self.set_list
+                    .entries
+                    .iter()
+                    .find(|e| &e.session_path == p)
+                    .map(|e| e.id)
+            });
         }
         self.saved_session_baseline = self.session.clone();
         if !cfg!(test) {
-            self.save_preferences();
-            self.save_autosave_workspace();
+            self.save_app_config();
         }
         if audio_cfg_changed {
-            self.restart_audio();
+            if !cfg!(test) {
+                self.restart_audio();
+            } else {
+                self.sync_master_gain_to_engine();
+                self.sync_input_config_to_engine();
+            }
         } else {
             self.rebuild_and_sync_racks();
             self.sync_master_gain_to_engine();
@@ -843,25 +930,75 @@ impl StageHostApp {
         }
     }
 
-    pub fn refresh_selected_driver_notes(&mut self) {
-        match self
-            .audio_engine
-            .query_driver_notes(self.selected_audio_device.as_deref())
+    fn apply_driver_notes(&mut self, notes: DriverNotes) {
+        if notes.input_channels > 0 && self.asio_input_channel >= notes.input_channels {
+            self.asio_input_channel = 0;
+        }
+        if notes.output_channels > 0 && self.asio_output_channel >= notes.output_channels {
+            self.asio_output_channel = 0;
+        }
+        if !notes.supported_sample_rates.is_empty()
+            && !notes.supported_sample_rates.contains(&self.selected_sample_rate)
         {
-            Ok(notes) => {
-                if notes.input_channels > 0 && self.asio_input_channel >= notes.input_channels {
-                    self.asio_input_channel = 0;
+            self.selected_sample_rate = if notes.supported_sample_rates.contains(&48_000) {
+                48_000
+            } else if notes.supported_sample_rates.contains(&44_100) {
+                44_100
+            } else {
+                notes.supported_sample_rates[0]
+            };
+        }
+        self.cached_driver_notes = Some(notes);
+        self.driver_notes_loading = false;
+        self.driver_notes_error = None;
+    }
+
+    pub fn refresh_selected_driver_notes(&mut self) {
+        if let Some(live) = self
+            .audio_engine
+            .try_active_driver_notes(self.selected_audio_device.as_deref())
+        {
+            self.driver_probe_rx = None;
+            self.apply_driver_notes(live);
+            return;
+        }
+
+        let target = self.selected_audio_device.clone();
+        if parse_driver_selection(target.as_deref()).0 == AudioDriverBackend::Wasapi {
+            self.driver_probe_rx = None;
+            match AudioEngine::probe_driver_notes(target.as_deref()) {
+                Ok(notes) => self.apply_driver_notes(notes),
+                Err(err) => {
+                    self.cached_driver_notes = None;
+                    self.driver_notes_loading = false;
+                    self.driver_notes_error = Some(err.to_string());
                 }
-                if notes.output_channels > 0 && self.asio_output_channel >= notes.output_channels {
-                    self.asio_output_channel = 0;
+            }
+            return;
+        }
+
+        // Probe offline ASIO COM drivers on a worker thread so the UI never freezes.
+        let (tx, rx) = mpsc::channel();
+        let ui_ctx = self.ui_ctx.clone();
+        let target_clone = target.clone();
+        self.driver_probe_rx = Some(rx);
+        self.driver_notes_loading = true;
+        self.cached_driver_notes = None;
+        self.driver_notes_error = None;
+        if let Err(err) = std::thread::Builder::new()
+            .name("stagehost-asio-probe".to_string())
+            .spawn(move || {
+                let res = AudioEngine::probe_driver_notes(target_clone.as_deref())
+                    .map_err(|e| e.to_string());
+                let _ = tx.send((target_clone, res));
+                if let Some(ctx) = ui_ctx {
+                    ctx.request_repaint();
                 }
-                self.cached_driver_notes = Some(notes);
-                self.driver_notes_error = None;
-            }
-            Err(err) => {
-                self.cached_driver_notes = None;
-                self.driver_notes_error = Some(err.to_string());
-            }
+            })
+        {
+            self.driver_probe_rx = None;
+            self.driver_notes_loading = false;
+            self.driver_notes_error = Some(format!("Failed to start ASIO probe thread: {err}"));
         }
     }
 
@@ -1121,20 +1258,12 @@ impl StageHostApp {
     }
 
     pub fn sync_params_to_engine(&mut self) {
-        self.sync_params_to_engine_impl(false);
-    }
-
-    pub fn sync_params_to_engine_with_slot_params(&mut self) {
-        self.sync_params_to_engine_impl(true);
-    }
-
-    fn sync_params_to_engine_impl(&mut self, include_slot_params: bool) {
         if !self.audio_engine.is_running() {
             return;
         }
         self.sync_input_capture_state();
         let cmd = EngineCommand::SyncLiveParams {
-            params: Box::new(LiveSessionParams::from_session(&self.session, include_slot_params)),
+            params: Box::new(LiveSessionParams::from_session(&self.session, false)),
         };
         if let Err(err) = self.audio_engine.send_command(cmd) {
             self.set_status(format!("Failed to sync parameters: {err}"), true);
@@ -1250,15 +1379,6 @@ impl StageHostApp {
         {
             self.set_status(format!("Tuner failed: {err}"), true);
         }
-    }
-
-    pub fn activate_sub_session(&mut self, id: Uuid) {
-        if let Err(err) = self.session.activate_sub_session(id) {
-            self.set_status(format!("Sub-Session switch failed: {err}"), true);
-            return;
-        }
-        self.sync_params_to_engine_with_slot_params();
-        self.sync_master_gain_to_engine();
     }
 
     pub fn refresh_auto_run_state(&mut self) {
@@ -1449,13 +1569,23 @@ impl StageHostApp {
         let preserved_switch_binds = self.take_session_switch_key_bindings();
         self.close_all_editors();
         self.slot_ui_handles.clear();
+        self.slot_param_catalog.clear();
+        self.slot_latencies.clear();
+        self.slot_sidechain_caps.clear();
+        self.expanded_param_slots.clear();
+        self.expanded_sidechain_slots.clear();
         self.session = SessionConfig::default();
+        self.selected_rack_id = self.session.racks.first().map(|r| r.id);
+        self.selected_rack_ids = self.selected_rack_id.into_iter().collect();
         self.preserve_session_switch_key_bindings(preserved_switch_binds);
         self.saved_session_baseline = self.session.clone();
         self.active_setlist_entry_id = None;
+        self.last_saved_session_path = None;
+        self.session_path_input.clear();
+        self.save_app_config();
         self.rebuild_and_sync_racks();
         self.sync_master_gain_to_engine();
-        self.set_status("Started new session", false);
+        self.set_status("Started new config", false);
     }
 
     pub fn request_new_session(&mut self) {
@@ -1466,27 +1596,62 @@ impl StageHostApp {
         }
     }
 
-    pub fn request_load_session(&mut self, path: PathBuf) {
-        if self.is_session_dirty() {
-            self.pending_session_action = Some(PendingSessionAction::LoadSession(path));
+    fn queue_or_load_session(&mut self, path: PathBuf) {
+        if let Some(ctx) = self.ui_ctx.clone().filter(|_| !self.hidden_to_tray && !cfg!(test)) {
+            let label = derive_session_title_from_file(&path)
+                .unwrap_or_else(|| path.display().to_string());
+            self.pending_ui_config_load = Some(PendingUiConfigLoad {
+                target: UiConfigLoadTarget::Path(path),
+                label,
+                painted_loading_frame: false,
+            });
+            ctx.request_repaint();
         } else {
             self.load_session_from_path(&path);
         }
     }
 
+    fn queue_or_load_setlist_entry(&mut self, entry_id: Uuid) {
+        if let Some(ctx) = self.ui_ctx.clone().filter(|_| !self.hidden_to_tray && !cfg!(test)) {
+            let label = self
+                .set_list
+                .entries
+                .iter()
+                .find(|e| e.id == entry_id)
+                .map(|e| e.title.clone())
+                .unwrap_or_else(|| "Config".to_string());
+            self.pending_ui_config_load = Some(PendingUiConfigLoad {
+                target: UiConfigLoadTarget::SetListEntry(entry_id),
+                label,
+                painted_loading_frame: false,
+            });
+            ctx.request_repaint();
+        } else {
+            self.load_setlist_entry(entry_id);
+        }
+    }
+
+    pub fn request_load_session(&mut self, path: PathBuf) {
+        if self.is_session_dirty() {
+            self.pending_session_action = Some(PendingSessionAction::LoadSession(path));
+        } else {
+            self.queue_or_load_session(path);
+        }
+    }
+
     pub fn request_load_setlist_entry(&mut self, entry_id: Uuid) {
         if self.is_session_dirty() {
-            if self.auto_save_on_song_switch && !self.session_path_input.trim().is_empty() {
+            if self.auto_save_on_song_switch {
                 self.save_session_to_disk();
                 if self.is_session_dirty() {
                     return;
                 }
-                self.load_setlist_entry(entry_id);
+                self.queue_or_load_setlist_entry(entry_id);
             } else {
                 self.pending_session_action = Some(PendingSessionAction::LoadSetListEntry(entry_id));
             }
         } else {
-            self.load_setlist_entry(entry_id);
+            self.queue_or_load_setlist_entry(entry_id);
         }
     }
 
@@ -1503,8 +1668,8 @@ impl StageHostApp {
         };
         match action {
             PendingSessionAction::NewSession => self.new_session(),
-            PendingSessionAction::LoadSession(path) => self.load_session_from_path(&path),
-            PendingSessionAction::LoadSetListEntry(id) => self.load_setlist_entry(id),
+            PendingSessionAction::LoadSession(path) => self.queue_or_load_session(path),
+            PendingSessionAction::LoadSetListEntry(id) => self.queue_or_load_setlist_entry(id),
         }
     }
 
@@ -1513,54 +1678,65 @@ impl StageHostApp {
     }
 
     pub fn add_slot_to_rack(&mut self, rack_id: Uuid, name: String, kind: PluginKind) {
-        self.push_undo_checkpoint();
+        if !self.session.racks.iter().any(|r| r.id == rack_id) {
+            return;
+        }
         let slot_cfg = PluginSlotConfig::new(name.clone(), kind);
         let slot_id = slot_cfg.id;
-        let Some(rack) = self.session.racks.iter_mut().find(|r| r.id == rack_id) else {
-            return;
-        };
-        rack.slots.push(slot_cfg.clone());
-        let slot_count_idx = rack.slots.len() - 1;
 
         if self.audio_engine.is_running() {
             let sample_rate = self.audio_engine.active_sample_rate().max(8_000) as f64;
             let max_block = (self.audio_engine.active_buffer_frames() as usize).max(2048);
             match self.instantiate_slot(&slot_cfg, sample_rate, max_block) {
                 Ok(built) => {
-                    self.slot_param_catalog.insert(slot_id, built.params);
-                    self.slot_latencies.insert(slot_id, built.live_slot.latency_samples);
-                    self.slot_sidechain_caps.insert(slot_id, built.supports_sidechain);
-                    if let Some(ui) = built.ui_handle {
-                        self.slot_ui_handles.insert(slot_id, ui);
-                    }
+                    self.push_undo_checkpoint();
+                    let Some(rack) = self.session.racks.iter_mut().find(|r| r.id == rack_id) else {
+                        return;
+                    };
+                    rack.slots.push(slot_cfg.clone());
+                    let slot_count_idx = rack.slots.len() - 1;
+                    let latency_smp = built.live_slot.latency_samples;
                     if let Err(err) = self.audio_engine.send_command(EngineCommand::AddSlot {
                         rack_id,
                         index: Some(slot_count_idx),
                         slot: Box::new(built.live_slot),
                     }) {
+                        if let Some(rack) = self.session.racks.iter_mut().find(|r| r.id == rack_id) {
+                            rack.slots.retain(|s| s.id != slot_id);
+                        }
                         self.set_status(format!("Failed to upload slot to audio engine: {err}"), true);
                         return;
                     }
+                    self.slot_param_catalog.insert(slot_id, built.params);
+                    self.slot_latencies.insert(slot_id, latency_smp);
+                    self.slot_sidechain_caps.insert(slot_id, built.supports_sidechain);
+                    if let Some(ui) = built.ui_handle {
+                        self.slot_ui_handles.insert(slot_id, ui);
+                    }
+                    self.mark_autosave_dirty();
                     if let Some(warn_msg) = built.state_warning {
                         self.set_status(warn_msg, true);
                         return;
                     }
+                    let sr = self.audio_engine.active_sample_rate().max(8_000) as f32;
+                    let ms = (latency_smp as f32 * 1000.0) / sr;
+                    let msg = if latency_smp > 0 {
+                        format!("Added '{name}' (plugin delay: {latency_smp} smp / {ms:.1} ms)")
+                    } else {
+                        format!("Added '{name}' (0 ms plugin delay)")
+                    };
+                    self.set_status(msg, false);
                 }
                 Err(err) => {
                     self.set_status(format!("{}: {err}", slot_cfg.name), true);
-                    return;
                 }
             }
-            if let Some(&latency_smp) = self.slot_latencies.get(&slot_id) {
-                let sr = self.audio_engine.active_sample_rate().max(8_000) as f32;
-                let ms = (latency_smp as f32 * 1000.0) / sr;
-                let msg = if latency_smp > 0 {
-                    format!("Added '{name}' (plugin delay: {latency_smp} smp / {ms:.1} ms)")
-                } else {
-                    format!("Added '{name}' (0 ms plugin delay)")
-                };
-                self.set_status(msg, false);
+        } else {
+            self.push_undo_checkpoint();
+            if let Some(rack) = self.session.racks.iter_mut().find(|r| r.id == rack_id) {
+                rack.slots.push(slot_cfg);
             }
+            self.mark_autosave_dirty();
         }
     }
 
@@ -1621,6 +1797,65 @@ impl StageHostApp {
             .send_command(EngineCommand::ReorderRacks { order });
     }
 
+    fn prune_keybindings_for_rack(&mut self, rack_id: Uuid) {
+        let mut write_idx = 0usize;
+        let mut idx = 0usize;
+        while idx < self.session.key_bindings.len() {
+            let mut keep = true;
+            match &mut self.session.key_bindings[idx].action {
+                KeyBindingAction::ToggleSlotEnabled { rack_id: rid, .. }
+                | KeyBindingAction::ToggleSlotBypass { rack_id: rid, .. }
+                | KeyBindingAction::OpenSlotEditor { rack_id: rid, .. }
+                | KeyBindingAction::SetSlotParam { rack_id: rid, .. }
+                | KeyBindingAction::ToggleRackMute { rack_id: rid }
+                | KeyBindingAction::ToggleRackSolo { rack_id: rid }
+                | KeyBindingAction::ToggleRackEnabled { rack_id: rid } => {
+                    if *rid == rack_id {
+                        keep = false;
+                    }
+                }
+                KeyBindingAction::ToggleRackSend {
+                    rack_id: src,
+                    target_rack_id: dst,
+                } => {
+                    if *src == rack_id || *dst == rack_id {
+                        keep = false;
+                    }
+                }
+                KeyBindingAction::ToggleMultiRackMute { rack_ids }
+                | KeyBindingAction::ToggleMultiRackSolo { rack_ids }
+                | KeyBindingAction::ToggleMultiRackEnabled { rack_ids } => {
+                    rack_ids.retain(|id| *id != rack_id);
+                    if rack_ids.is_empty() {
+                        keep = false;
+                    }
+                }
+                KeyBindingAction::LoadSessionFile { .. } => {}
+            }
+            if keep {
+                if write_idx != idx {
+                    self.session.key_bindings.swap(write_idx, idx);
+                }
+                write_idx += 1;
+            }
+            idx += 1;
+        }
+        self.session.key_bindings.truncate(write_idx);
+    }
+
+    fn prune_keybindings_for_slot(&mut self, slot_id: Uuid) {
+        self.session.key_bindings.retain(|b| {
+            !matches!(
+                &b.action,
+                KeyBindingAction::ToggleSlotEnabled { slot_id: sid, .. }
+                    | KeyBindingAction::ToggleSlotBypass { slot_id: sid, .. }
+                    | KeyBindingAction::OpenSlotEditor { slot_id: sid, .. }
+                    | KeyBindingAction::SetSlotParam { slot_id: sid, .. }
+                    if *sid == slot_id
+            )
+        });
+    }
+
     pub fn remove_rack_incremental(&mut self, rack_id: Uuid) {
         if let Some(rack) = self.session.racks.iter().find(|r| r.id == rack_id) {
             for slot in &rack.slots {
@@ -1631,6 +1866,8 @@ impl StageHostApp {
                 self.slot_param_catalog.remove(&slot.id);
                 self.slot_latencies.remove(&slot.id);
                 self.slot_sidechain_caps.remove(&slot.id);
+                self.expanded_param_slots.remove(&slot.id);
+                self.expanded_sidechain_slots.remove(&slot.id);
             }
         }
         self.session.racks.retain(|r| r.id != rack_id);
@@ -1645,6 +1882,7 @@ impl StageHostApp {
                 }
             }
         }
+        self.prune_keybindings_for_rack(rack_id);
         if self.selected_rack_id == Some(rack_id) {
             self.selected_rack_id = None;
         }
@@ -1672,6 +1910,9 @@ impl StageHostApp {
         self.slot_param_catalog.remove(&removed.id);
         self.slot_latencies.remove(&removed.id);
         self.slot_sidechain_caps.remove(&removed.id);
+        self.expanded_param_slots.remove(&removed.id);
+        self.expanded_sidechain_slots.remove(&removed.id);
+        self.prune_keybindings_for_slot(removed.id);
         if self.audio_engine.is_running() {
             let _ = self.audio_engine.send_command(EngineCommand::RemoveSlot {
                 rack_id,
@@ -1734,20 +1975,22 @@ impl StageHostApp {
     }
 
     pub fn save_session_to_disk(&mut self) {
-        let path = PathBuf::from(self.session_path_input.trim());
-        if is_settings_bundle_path(&path) {
-            self.export_all_settings_file(&path);
-            return;
-        }
+        let trimmed = self.session_path_input.trim();
+        let is_internal_default = trimmed.is_empty();
+        let path = if is_internal_default {
+            app_config_path()
+        } else {
+            PathBuf::from(trimmed)
+        };
         self.capture_live_plugin_states();
         match save_session(&path, &self.session) {
             Ok(()) => {
                 self.saved_session_baseline = self.session.clone();
-                self.last_saved_session_path = Some(path.clone());
-                if !cfg!(test) {
-                    self.save_preferences();
+                if !is_internal_default {
+                    self.last_saved_session_path = Some(path.clone());
                 }
-                self.set_status(format!("Session saved to {}", path.display()), false);
+                self.save_app_config();
+                self.set_status(format!("Config saved to {}", path.display()), false);
             }
             Err(err) => self.set_status(format!("Save failed: {err}"), true),
         }
@@ -1758,44 +2001,50 @@ impl StageHostApp {
     }
 
     fn load_session_or_settings_preset(&mut self, path: &Path, preserve_session_list: bool) {
-        if is_settings_bundle_path(path) {
-            match load_json_file::<AppSettingsBundle>(path) {
-                Ok(bundle) => {
-                    self.session_path_input = path.display().to_string();
-                    self.apply_settings_bundle(bundle, preserve_session_list, false);
-                    self.set_status(format!("Loaded settings preset {}", path.display()), false);
-                }
-                Err(err) => self.set_status(format!("Load failed: {err}"), true),
-            }
+        if let Ok(bundle) = load_json_file::<AppSettingsBundle>(path) {
+            self.session_path_input = path.display().to_string();
+            self.last_saved_session_path = Some(path.to_path_buf());
+            self.active_setlist_entry_id = self
+                .set_list
+                .entries
+                .iter()
+                .find(|e| e.session_path == path)
+                .map(|e| e.id);
+            // Rig/Config preset switches never overwrite global Audio Engine / `preferences.json`.
+            self.apply_settings_bundle(bundle, preserve_session_list, false);
+            self.set_status(format!("Loaded config {}", path.display()), false);
             return;
         }
 
         match load_session(path) {
             Ok(loaded) => {
                 let preserved_switch_binds = self.take_session_switch_key_bindings();
-                self.close_all_editors();
-                self.slot_ui_handles.clear();
+                self.reset_loaded_config_caches();
                 self.session = loaded;
+                if self
+                    .selected_rack_id
+                    .is_none_or(|rid| !self.session.racks.iter().any(|r| r.id == rid))
+                {
+                    self.selected_rack_id = self.session.racks.first().map(|r| r.id);
+                }
+                self.selected_rack_ids = self.selected_rack_id.into_iter().collect();
                 self.preserve_session_switch_key_bindings(preserved_switch_binds);
                 self.saved_session_baseline = self.session.clone();
                 self.session_path_input = path.display().to_string();
                 self.last_saved_session_path = Some(path.to_path_buf());
-                if !cfg!(test) {
-                    self.save_preferences();
-                    self.save_autosave_workspace();
-                }
+                self.active_setlist_entry_id = self
+                    .set_list
+                    .entries
+                    .iter()
+                    .find(|e| e.session_path == path)
+                    .map(|e| e.id);
+                self.save_app_config();
                 self.rebuild_and_sync_racks();
                 self.sync_master_gain_to_engine();
-                self.set_status(format!("Loaded session {}", path.display()), false);
+                self.set_status(format!("Loaded config {}", path.display()), false);
             }
             Err(session_err) => {
-                if let Ok(bundle) = load_json_file::<AppSettingsBundle>(path) {
-                    self.session_path_input = path.display().to_string();
-                    self.apply_settings_bundle(bundle, preserve_session_list, false);
-                    self.set_status(format!("Loaded settings preset {}", path.display()), false);
-                } else {
-                    self.set_status(format!("Load failed: {session_err}"), true);
-                }
+                self.set_status(format!("Load failed: {session_err}"), true);
             }
         }
     }
@@ -1841,7 +2090,9 @@ impl StageHostApp {
         }
         let path_trimmed = self.session_path_input.trim();
         if !path_trimmed.is_empty()
-            && (Path::new(path_trimmed).exists() || path_trimmed != "session.stagehost.json")
+            && (Path::new(path_trimmed).exists()
+                || (path_trimmed != "config.stagehost-settings.json"
+                    && path_trimmed != "session.stagehost.json"))
         {
             if let Some(name) = Path::new(path_trimmed).file_name().and_then(|n| n.to_str()) {
                 if !name.trim().is_empty() {
@@ -1850,39 +2101,28 @@ impl StageHostApp {
             }
         }
         let sess_name = self.session.name.trim();
-        if sess_name.is_empty() {
-            "Untitled Session".to_string()
+        if sess_name.is_empty() || sess_name == "Untitled Session" {
+            "config.json".to_string()
         } else {
             sess_name.to_string()
         }
     }
 
-    pub fn save_setlist_to_disk(&mut self) {
-        let path = PathBuf::from(self.setlist_path_input.trim());
-        match save_set_list(&path, &self.set_list) {
-            Ok(()) => {
-                self.last_saved_setlist_path = Some(path.clone());
-                self.save_preferences();
-                self.set_status(format!("Session list saved to {}", path.display()), false);
+    pub fn active_config_display_name(&self) -> String {
+        if let Some(active_id) = self.active_setlist_entry_id {
+            if let Some(entry) = self.set_list.entries.iter().find(|e| e.id == active_id) {
+                let title = entry.title.trim();
+                if !title.is_empty() {
+                    return title.to_string();
+                }
             }
-            Err(err) => self.set_status(format!("Session list save failed: {err}"), true),
         }
-    }
-
-    pub fn load_setlist_from_disk(&mut self) {
-        let path = PathBuf::from(self.setlist_path_input.trim());
-        match load_set_list(&path) {
-            Ok(loaded) => {
-                self.set_list = loaded;
-                self.prune_missing_session_list_entries();
-                self.normalize_session_list_titles();
-                self.active_setlist_entry_id = self.set_list.entries.first().map(|e| e.id);
-                self.last_saved_setlist_path = Some(path.clone());
-                self.save_preferences();
-                self.save_autosave_workspace();
-                self.set_status(format!("Session list loaded from {}", path.display()), false);
-            }
-            Err(err) => self.set_status(format!("Session list load failed: {err}"), true),
+        let filename = self.active_session_config_filename();
+        let stripped = strip_session_extension(&filename).trim();
+        if stripped.is_empty() {
+            filename
+        } else {
+            stripped.to_string()
         }
     }
 
@@ -1928,7 +2168,7 @@ impl StageHostApp {
             let title = entry.title.clone();
             self.remove_session_list_entry(entry.id);
             self.set_status(
-                format!("Session file '{title}' was moved or deleted; removed from Session List"),
+                format!("Config file '{title}' was moved or deleted; removed from Config List"),
                 true,
             );
             return;
@@ -1967,11 +2207,14 @@ impl StageHostApp {
 
     pub fn add_current_session_to_setlist(&mut self) {
         let trimmed = self.session_path_input.trim();
-        let path = if trimmed.is_empty() {
-            PathBuf::from("session.stagehost.json")
-        } else {
-            PathBuf::from(trimmed)
-        };
+        if trimmed.is_empty() {
+            self.set_status(
+                "Save Config As... or 'Save Current Config to Preset List...' before adding to Config List",
+                true,
+            );
+            return;
+        }
+        let path = PathBuf::from(trimmed);
         if !path.exists() {
             self.session_path_input = path.display().to_string();
             self.save_session_to_disk();
@@ -1990,7 +2233,6 @@ impl StageHostApp {
                 existing.title = detected;
             }
             let id = existing.id;
-            self.active_setlist_entry_id = Some(id);
             if !cfg!(test) {
                 self.save_autosave_workspace();
             }
@@ -2003,7 +2245,7 @@ impl StageHostApp {
                 if !self.session.name.trim().is_empty() && path == Path::new(self.session_path_input.trim()) {
                     self.session.name.clone()
                 } else {
-                    "Untitled Session".to_string()
+                    "Untitled Config".to_string()
                 }
             });
         let id = Uuid::new_v4();
@@ -2014,11 +2256,16 @@ impl StageHostApp {
             notes: String::new(),
             enabled: true,
         });
-        self.active_setlist_entry_id = Some(id);
         if !cfg!(test) {
             self.save_autosave_workspace();
         }
-        self.set_status(format!("Added '{title}' to Session List"), false);
+        self.set_status(format!("Added '{title}' to Config List"), false);
+        id
+    }
+
+    pub fn import_and_activate_config_file(&mut self, path: PathBuf) -> Uuid {
+        let id = self.add_session_file_to_list(path);
+        self.request_load_setlist_entry(id);
         id
     }
 
@@ -2029,6 +2276,10 @@ impl StageHostApp {
     }
 
     pub fn open_slot_editor(&mut self, rack_id: Uuid, slot_id: Uuid, title: &str) {
+        if self.hidden_to_tray {
+            self.pending_open_editor = Some((rack_id, slot_id, title.to_string()));
+            return;
+        }
         let Some(handle) = self.slot_ui_handles.get_mut(&slot_id) else {
             self.set_status("Plugin UI handle is not active (start audio engine first)", true);
             return;
@@ -2061,7 +2312,36 @@ impl StageHostApp {
         self.audio_engine.poll_retired_racks();
         self.flush_debounced_autosave(false);
 
+        if let Some(rx) = self.driver_probe_rx.take() {
+            match rx.try_recv() {
+                Ok((probed_sel, res)) => {
+                    if probed_sel == self.selected_audio_device {
+                        self.driver_notes_loading = false;
+                        match res {
+                            Ok(notes) => {
+                                self.apply_driver_notes(notes);
+                                self.save_preferences();
+                            }
+                            Err(err) => {
+                                self.cached_driver_notes = None;
+                                self.driver_notes_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.driver_probe_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.driver_notes_loading = false;
+                }
+            }
+        }
+
         if ui_visible {
+            for handle in self.slot_ui_handles.values_mut() {
+                handle.idle();
+            }
             if let Some(t) = self.audio_engine.poll_telemetry() {
                 self.telemetry = t;
             }
@@ -2078,12 +2358,22 @@ impl StageHostApp {
                 }
             }
 
-            for (_, slot_id) in self.editor_windows.poll_closed() {
+            for (rack_id, slot_id) in self.editor_windows.poll_closed() {
+                let mut refreshed_params: Option<Vec<PluginParamInfo>> = None;
                 if let Some(handle) = self.slot_ui_handles.get_mut(&slot_id) {
                     handle.close_editor();
                     if self.expanded_param_slots.contains(&slot_id) {
-                        self.slot_param_catalog.insert(slot_id, handle.parameters());
+                        refreshed_params = Some(handle.parameters());
                     }
+                }
+                self.editor_windows.finish_close(rack_id, slot_id);
+                if let Some(params) = refreshed_params {
+                    if let Some(slot) = self.find_slot_mut(rack_id, slot_id) {
+                        for p in &params {
+                            slot.params.insert(p.id, p.value);
+                        }
+                    }
+                    self.slot_param_catalog.insert(slot_id, params);
                 }
             }
         }
@@ -2216,7 +2506,7 @@ impl StageHostApp {
                         rack_ids: self.keybind_draft_rack_ids.clone(),
                     }
                 }
-                KeybindDraftAction::LoadSessionFile => unreachable!(),
+                KeybindDraftAction::LoadSessionFile => return false,
             }
         };
 
@@ -2471,32 +2761,6 @@ impl StageHostApp {
         }
         if ctx.input(|i| i.key_pressed(egui::Key::PageDown)) {
             self.step_setlist(1);
-            return;
-        }
-
-        let alt_digit = ctx.input(|i| {
-            if !i.modifiers.alt {
-                return None;
-            }
-            const NUM_KEYS: [egui::Key; 9] = [
-                egui::Key::Num1,
-                egui::Key::Num2,
-                egui::Key::Num3,
-                egui::Key::Num4,
-                egui::Key::Num5,
-                egui::Key::Num6,
-                egui::Key::Num7,
-                egui::Key::Num8,
-                egui::Key::Num9,
-            ];
-            NUM_KEYS.iter().position(|&k| i.key_pressed(k))
-        });
-
-        if let Some(idx) = alt_digit {
-            if let Some(sub) = self.session.sub_sessions.get(idx) {
-                let id = sub.id;
-                self.activate_sub_session(id);
-            }
         }
 
         // Local capture handled above when matched; keep remaining built-in fallback flow clean.
@@ -2730,7 +2994,7 @@ impl StageHostApp {
                 }
             }
             KeyBindingAction::LoadSessionFile { entry_id, path } => {
-                if self.auto_save_on_song_switch && !self.session_path_input.trim().is_empty() {
+                if self.auto_save_on_song_switch && self.is_session_dirty() {
                     self.save_session_to_disk();
                 }
                 if let Some(entry) = self
@@ -2744,7 +3008,7 @@ impl StageHostApp {
                     if !entry.session_path.is_file() {
                         self.remove_session_list_entry(entry.id);
                         self.set_status(
-                            format!("Session file '{title}' was moved or deleted; removed from Session List"),
+                            format!("Config file '{title}' was moved or deleted; removed from Config List"),
                             true,
                         );
                         return;
@@ -2791,6 +3055,7 @@ impl StageHostApp {
             self.sync_rack_order_to_engine();
         }
         self.selected_rack_id = Some(cloned_id);
+        self.mark_autosave_dirty();
         self.set_status(format!("Duplicated rack '{cloned_name}'"), false);
     }
 
@@ -2805,39 +3070,51 @@ impl StageHostApp {
         let Some(mut cloned) = cloned_opt else {
             return;
         };
-        self.push_undo_checkpoint();
         cloned.id = Uuid::new_v4();
         cloned.name = format!("{} (Copy)", cloned.name);
         let cloned_id = cloned.id;
         let cloned_name = cloned.name.clone();
-        if let Some(rack) = self.session.racks.iter_mut().find(|r| r.id == rack_id) {
-            rack.slots.insert(slot_idx + 1, cloned.clone());
-        }
         if self.audio_engine.is_running() {
             let sample_rate = self.audio_engine.active_sample_rate().max(8_000) as f64;
             let max_block = (self.audio_engine.active_buffer_frames() as usize).max(2048);
             match self.instantiate_slot(&cloned, sample_rate, max_block) {
                 Ok(built) => {
+                    self.push_undo_checkpoint();
+                    if let Some(rack) = self.session.racks.iter_mut().find(|r| r.id == rack_id) {
+                        rack.slots.insert(slot_idx + 1, cloned);
+                    }
+                    let latency = built.live_slot.latency_samples;
+                    if let Err(err) = self.audio_engine.send_command(EngineCommand::AddSlot {
+                        rack_id,
+                        index: Some(slot_idx + 1),
+                        slot: Box::new(built.live_slot),
+                    }) {
+                        if let Some(rack) = self.session.racks.iter_mut().find(|r| r.id == rack_id) {
+                            rack.slots.retain(|s| s.id != cloned_id);
+                        }
+                        self.set_status(format!("Duplicate slot failed: {err}"), true);
+                        return;
+                    }
                     self.slot_param_catalog.insert(cloned_id, built.params);
-                    self.slot_latencies
-                        .insert(cloned_id, built.live_slot.latency_samples);
+                    self.slot_latencies.insert(cloned_id, latency);
                     self.slot_sidechain_caps
                         .insert(cloned_id, built.supports_sidechain);
                     if let Some(ui) = built.ui_handle {
                         self.slot_ui_handles.insert(cloned_id, ui);
                     }
-                    let _ = self.audio_engine.send_command(EngineCommand::AddSlot {
-                        rack_id,
-                        index: Some(slot_idx + 1),
-                        slot: Box::new(built.live_slot),
-                    });
                 }
                 Err(err) => {
                     self.set_status(format!("Duplicate slot failed: {err}"), true);
                     return;
                 }
             }
+        } else {
+            self.push_undo_checkpoint();
+            if let Some(rack) = self.session.racks.iter_mut().find(|r| r.id == rack_id) {
+                rack.slots.insert(slot_idx + 1, cloned);
+            }
         }
+        self.mark_autosave_dirty();
         self.set_status(format!("Duplicated slot '{cloned_name}'"), false);
     }
 
@@ -2849,6 +3126,7 @@ impl StageHostApp {
         self.push_undo_checkpoint();
         self.session.racks.swap(index, target as usize);
         self.sync_rack_order_to_engine();
+        self.mark_autosave_dirty();
     }
 
     pub fn builtin_catalog() -> Vec<(&'static str, &'static str, PluginKind)> {
@@ -2891,8 +3169,7 @@ impl StageHostApp {
             history: SessionHistory::default(),
             set_list: SetList::default(),
             active_setlist_entry_id: None,
-            session_path_input: "session.stagehost.json".to_string(),
-            setlist_path_input: "setlist.stagelist.json".to_string(),
+            session_path_input: String::new(),
             available_audio_devices: Vec::new(),
             selected_audio_device: None,
             available_input_devices: Vec::new(),
@@ -2901,7 +3178,9 @@ impl StageHostApp {
             asio_output_channel: 0,
             show_driver_notes: false,
             cached_driver_notes: None,
+            driver_notes_loading: false,
             driver_notes_error: None,
+            driver_probe_rx: None,
             input_enabled: true,
             input_gain_db: 0.0,
             input_mode: InputChannelMode::Stereo,
@@ -2969,7 +3248,6 @@ impl StageHostApp {
             cable_drag_source: None,
             rack_drag_source: None,
             slot_drag_source: None,
-            new_sub_session_name: String::new(),
             new_rack_name: String::new(),
             slot_param_catalog: HashMap::new(),
             expanded_param_slots: HashSet::new(),
@@ -2988,6 +3266,8 @@ impl StageHostApp {
             ui_visible_sent: true,
             input_capture_sent: true,
             autosave_pending_since: None,
+            pending_open_editor: None,
+            pending_ui_config_load: None,
             browser_catalog_dirty: true,
             browser_catalog_cache: Vec::new(),
             browser_vendors_cache: Vec::new(),
@@ -3039,12 +3319,13 @@ impl StageHostApp {
 
     fn enter_tray_sleep(&mut self, ctx: Option<&egui::Context>, send_close_cmd: bool) {
         info!("Closing UI viewport to enter system tray (send_close={send_close_cmd})");
+        self.close_all_editors();
         if !cfg!(test) {
+            self.capture_live_plugin_states();
             self.save_preferences();
-            self.flush_debounced_autosave(true);
+            self.autosave_pending_since = None;
             self.save_autosave_workspace();
         }
-        self.close_all_editors();
         self.audio_engine.poll_retired_racks();
         self.show_settings = false;
         self.show_keybindings = false;
@@ -3121,6 +3402,10 @@ impl StageHostApp {
             for combo in global_presses {
                 self.trigger_matching_key_bindings_deduped(&combo);
             }
+            if self.pending_open_editor.is_some() {
+                self.hidden_to_tray = false;
+                return true;
+            }
 
             self.poll_background_state(false);
 
@@ -3180,6 +3465,23 @@ impl eframe::App for StageHostApp {
         }
 
         self.poll_background_state(ui_visible);
+        if ui_visible {
+            if self
+                .pending_ui_config_load
+                .as_ref()
+                .is_some_and(|pending| pending.painted_loading_frame)
+            {
+                if let Some(pending) = self.pending_ui_config_load.take() {
+                    match pending.target {
+                        UiConfigLoadTarget::SetListEntry(id) => self.load_setlist_entry(id),
+                        UiConfigLoadTarget::Path(path) => self.load_session_from_path(&path),
+                    }
+                }
+            }
+            if let Some((rack_id, slot_id, title)) = self.pending_open_editor.take() {
+                self.open_slot_editor(rack_id, slot_id, &title);
+            }
+        }
         self.handle_global_shortcuts(&ctx);
 
         if !ui_visible {
@@ -3283,6 +3585,10 @@ impl eframe::App for StageHostApp {
             });
 
         panels::draw_modals(self, ui.ctx());
+        if let Some(ref mut pending) = self.pending_ui_config_load {
+            pending.painted_loading_frame = true;
+            ui.ctx().request_repaint();
+        }
     }
 }
 
@@ -3297,9 +3603,11 @@ impl Drop for StageHostApp {
 }
 
 fn portable_settings_path() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("stagehost.stagehost-settings.json")))
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    ["config.json", "stagehost.stagehost-settings.json"]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file())
 }
 
 struct InstantiatedSlot {
@@ -3418,16 +3726,7 @@ pub fn is_builtin_shortcut(combo: &KeyComboSpec) -> bool {
     if combo.ctrl && !combo.alt && matches!(combo.key.as_str(), "S" | "Z" | "Y") {
         return true;
     }
-    if !combo.ctrl && !combo.alt && !combo.shift && matches!(combo.key.as_str(), "PageUp" | "PageDown") {
-        return true;
-    }
-    combo.alt
-        && !combo.ctrl
-        && !combo.shift
-        && matches!(
-            combo.key.as_str(),
-            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
-        )
+    !combo.ctrl && !combo.alt && !combo.shift && matches!(combo.key.as_str(), "PageUp" | "PageDown")
 }
 
 fn is_fn_or_mod_combo(combo: &KeyComboSpec) -> bool {
@@ -3443,12 +3742,6 @@ fn is_first_path_newer_or_only(first: &Path, second: Option<&PathBuf>) -> bool {
         (Some(_), None) => true,
         _ => false,
     }
-}
-
-pub fn is_settings_bundle_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".stagehost-settings.json"))
 }
 
 fn strip_session_extension(stem: &str) -> &str {
@@ -3516,19 +3809,59 @@ mod tests {
         };
         let bundle_a = AppSettingsBundle {
             schema_version: 1,
-            preferences: HostPreferences::default(),
+            preferences: HostPreferences {
+                output_device: Some("ASIO - Focusrite USB ASIO".to_string()),
+                input_device: Some("Line In (USB)".to_string()),
+                asio_input_channel: 2,
+                asio_output_channel: 2,
+                sample_rate: 96_000,
+                buffer_frames: 128,
+                ..HostPreferences::default()
+            },
             scanned_plugins: Vec::new(),
             active_session: session_a,
             set_list: SetList::default(),
         };
         save_json_file(&preset_a_path, &bundle_a).expect("write settings bundle A");
 
-        let session_b = SessionConfig {
+        let mut rack_b = session_core::RackConfig::new("Lead Rack");
+        let lead_rack_id = rack_b.id;
+        rack_b.slots.push(PluginSlotConfig::new(
+            "Gain & Safety Limiter",
+            PluginKind::BuiltInEffect(BuiltInEffectKind::GainLimiter),
+        ));
+        let mut session_b = SessionConfig {
             name: "Lead Session".to_string(),
             master_gain_db: 2.5,
+            racks: vec![rack_b],
             ..Default::default()
         };
-        save_session(&preset_b_path, &session_b).expect("write session B");
+        session_b.key_bindings.push(KeyBindingConfig {
+            id: Uuid::new_v4(),
+            enabled: true,
+            combo: KeyComboSpec {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                key: "F5".to_string(),
+            },
+            action: KeyBindingAction::ToggleRackMute {
+                rack_id: lead_rack_id,
+            },
+        });
+        let bundle_b = AppSettingsBundle {
+            schema_version: 1,
+            preferences: HostPreferences {
+                output_device: Some("ASIO - Voicemeeter Insert Virtual ASIO".to_string()),
+                sample_rate: 48_000,
+                buffer_frames: 256,
+                ..HostPreferences::default()
+            },
+            scanned_plugins: Vec::new(),
+            active_session: session_b,
+            set_list: SetList::default(),
+        };
+        save_json_file(&preset_b_path, &bundle_b).expect("write settings bundle B");
 
         let mut app = StageHostApp::new_for_ui_test(SessionConfig::default());
         app.selected_audio_device = Some("ASIO - Focusrite USB ASIO".to_string());
@@ -3563,7 +3896,7 @@ mod tests {
         app.keybind_draft_combo = key_f2.clone();
         assert!(app.commit_keybind_draft());
 
-        // Trigger F1 -> loads .stagehost-settings.json while preserving Session List, keybinds, and Audio Engine config.
+        // Trigger F1 -> loads config A (even if bundle format) while preserving Config List, switch keybinds, and active Audio Engine.
         app.trigger_matching_key_bindings_deduped(&key_f1);
         assert_eq!(app.session.name, "Clean Preset");
         assert_eq!(app.active_session_config_filename(), "clean.stagehost-settings.json");
@@ -3578,18 +3911,27 @@ mod tests {
         assert_eq!(app.asio_input_channel, 2);
         assert_eq!(app.asio_output_channel, 2);
 
-        // Trigger F2 -> switches to .stagehost.json, F1 binding must still remain active!
+        // Trigger F2 -> loads config B's racks & per-rack keybind (F5) without overwriting active Audio Engine!
         app.trigger_matching_key_bindings_deduped(&key_f2);
         assert_eq!(app.session.name, "Lead Session");
         assert_eq!(app.active_session_config_filename(), "lead.stagehost.json");
         assert_eq!(app.active_setlist_entry_id, Some(entry_b));
+        assert_eq!(
+            app.selected_audio_device.as_deref(),
+            Some("ASIO - Focusrite USB ASIO")
+        );
+        assert_eq!(app.selected_sample_rate, 96_000);
+        assert_eq!(app.selected_buffer_frames, 128);
+        assert!(app.session.key_bindings.iter().any(|b| b.combo.key == "F5"));
 
         // Wait past the dual-source dedup window before pressing F1 again.
         std::thread::sleep(Duration::from_millis(55));
-        // Switch back with F1 to confirm LoadSessionFile bindings survived switch.
         app.trigger_matching_key_bindings_deduped(&key_f1);
         assert_eq!(app.session.name, "Clean Preset");
-        assert_eq!(app.active_session_config_filename(), "clean.stagehost-settings.json");
+        assert_eq!(
+            app.selected_audio_device.as_deref(),
+            Some("ASIO - Focusrite USB ASIO")
+        );
         assert_eq!(app.active_setlist_entry_id, Some(entry_a));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3601,8 +3943,8 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let file_a = dir.join("stay.stagehost.json");
         let file_b = dir.join("moved.stagehost.json");
-        save_session(&file_a, &SessionConfig::default()).expect("write stay");
-        save_session(&file_b, &SessionConfig::default()).expect("write moved");
+        save_json_file(&file_a, &SessionConfig::default()).expect("write stay");
+        save_json_file(&file_b, &SessionConfig::default()).expect("write moved");
 
         let mut app = StageHostApp::new_for_ui_test(SessionConfig::default());
         let id_a = app.add_session_file_to_list(file_a.clone());
@@ -3641,21 +3983,35 @@ mod tests {
     }
 
     #[test]
-    fn startup_config_path_autoloads_chosen_preset_and_keeps_audio_and_keybinds() {
+    fn startup_config_path_autoloads_chosen_preset_with_audio_and_keybinds() {
         let dir = std::env::temp_dir().join(format!("stagehost_startup_cfg_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let preset_path = dir.join("live_rig.stagehost-settings.json");
         let autosave_path = dir.join("autosave_session.stagehost.json");
 
-        let startup_sess = SessionConfig {
+        let mut startup_sess = SessionConfig {
             name: "Live Rig".to_string(),
             master_gain_db: -4.5,
             ..Default::default()
         };
+        let rack_id = startup_sess.racks[0].id;
+        startup_sess.key_bindings.push(KeyBindingConfig {
+            id: Uuid::new_v4(),
+            enabled: true,
+            combo: KeyComboSpec {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                key: "F6".to_string(),
+            },
+            action: KeyBindingAction::ToggleRackMute { rack_id },
+        });
         let bundle = AppSettingsBundle {
             schema_version: 1,
             preferences: HostPreferences {
-                output_device: Some("WASAPI - Old Device".to_string()),
+                output_device: Some("ASIO - Focusrite USB ASIO".to_string()),
+                sample_rate: 96_000,
+                buffer_frames: 128,
                 ..HostPreferences::default()
             },
             scanned_plugins: Vec::new(),
@@ -3680,10 +4036,10 @@ mod tests {
                 path: preset_path.clone(),
             },
         });
-        save_session(&autosave_path, &autosave_sess).expect("save autosave");
+        save_json_file(&autosave_path, &autosave_sess).expect("save autosave");
 
         let mut app = StageHostApp::new_for_ui_test(SessionConfig::default());
-        app.selected_audio_device = Some("ASIO - Voicemeeter Insert Virtual ASIO".to_string());
+        app.selected_audio_device = Some("WASAPI - Default".to_string());
         app.set_startup_config_path(Some(preset_path.clone()));
 
         assert!(app.load_startup_config_from_preferences(&autosave_path));
@@ -3691,9 +4047,12 @@ mod tests {
         assert!((app.session.master_gain_db - (-4.5)).abs() < 1e-4);
         assert_eq!(
             app.selected_audio_device.as_deref(),
-            Some("ASIO - Voicemeeter Insert Virtual ASIO")
+            Some("WASAPI - Default")
         );
+        assert_eq!(app.selected_sample_rate, 48_000);
+        assert_eq!(app.selected_buffer_frames, 256);
         assert_eq!(app.last_saved_session_path.as_ref(), Some(&preset_path));
+        assert!(app.session.key_bindings.iter().any(|b| b.combo.key == "F6"));
         assert!(app.session.key_bindings.iter().any(|b| {
             matches!(&b.action, KeyBindingAction::LoadSessionFile { entry_id, .. } if *entry_id == switch_entry_id)
         }));
@@ -3719,5 +4078,135 @@ mod tests {
         app.request_exit_app(&ctx);
         assert!(app.force_exit);
         assert!(!app.hidden_to_tray);
+    }
+
+    #[test]
+    fn removing_slot_and_rack_prunes_orphaned_keybindings() {
+        let mut session = SessionConfig::default();
+        let rack_a = session.racks[0].id;
+        let slot_a = session.racks[0].slots[0].id;
+        let rack_b = session_core::RackConfig::new("Rack B");
+        let rack_b_id = rack_b.id;
+        session.racks.push(rack_b);
+
+        let dummy_combo = KeyComboSpec {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            key: "1".to_string(),
+        };
+        session.key_bindings.push(KeyBindingConfig {
+            id: Uuid::new_v4(),
+            enabled: true,
+            combo: dummy_combo.clone(),
+            action: KeyBindingAction::ToggleSlotBypass {
+                rack_id: rack_a,
+                slot_id: slot_a,
+            },
+        });
+        session.key_bindings.push(KeyBindingConfig {
+            id: Uuid::new_v4(),
+            enabled: true,
+            combo: dummy_combo.clone(),
+            action: KeyBindingAction::ToggleRackMute { rack_id: rack_a },
+        });
+        session.key_bindings.push(KeyBindingConfig {
+            id: Uuid::new_v4(),
+            enabled: true,
+            combo: dummy_combo,
+            action: KeyBindingAction::ToggleMultiRackMute {
+                rack_ids: vec![rack_a, rack_b_id],
+            },
+        });
+
+        let mut app = StageHostApp::new_for_ui_test(session);
+        app.expanded_param_slots.insert(slot_a);
+        app.remove_slot_incremental(rack_a, 0);
+        assert!(!app.expanded_param_slots.contains(&slot_a));
+        assert_eq!(app.session.key_bindings.len(), 2);
+
+        app.remove_rack_incremental(rack_a);
+        assert_eq!(app.session.key_bindings.len(), 1);
+        assert!(matches!(
+            &app.session.key_bindings[0].action,
+            KeyBindingAction::ToggleMultiRackMute { rack_ids } if rack_ids == &vec![rack_b_id]
+        ));
+
+        app.remove_rack_incremental(rack_b_id);
+        assert!(app.session.key_bindings.is_empty());
+    }
+
+    #[test]
+    fn switching_or_resetting_config_clears_stale_history_and_tracks_active_entry() {
+        let dir = std::env::temp_dir().join(format!("stagehost_switch_cfg_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let preset_a = dir.join("rig_a.stagehost.json");
+        let preset_b = dir.join("rig_b.stagehost.json");
+        let outside = dir.join("outside.stagehost.json");
+
+        let mut sess_a = SessionConfig {
+            name: "Rig A".to_string(),
+            master_gain_db: -2.0,
+            ..Default::default()
+        };
+        let slot_a = sess_a.racks[0].slots[0].id;
+        sess_a.racks[0].name = "Vocal".to_string();
+        save_json_file(&preset_a, &sess_a).expect("write A");
+
+        let sess_b = SessionConfig {
+            name: "Rig B".to_string(),
+            master_gain_db: 1.5,
+            ..Default::default()
+        };
+        save_json_file(&preset_b, &sess_b).expect("write B");
+        save_json_file(
+            &outside,
+            &SessionConfig {
+                name: "Outside".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("write outside");
+
+        let mut app = StageHostApp::new_for_ui_test(SessionConfig::default());
+        assert!(app.session_path_input.is_empty());
+        // Adding current unsaved config without an external path must fail safely rather than writing CWD.
+        app.add_current_session_to_setlist();
+        assert!(app.set_list.entries.is_empty());
+        assert!(app.status_banner.as_ref().is_some_and(|(_, is_err)| *is_err));
+
+        let id_a = app.add_session_file_to_list(preset_a.clone());
+        let id_b = app.add_session_file_to_list(preset_b.clone());
+        app.load_session_from_path(&preset_a);
+        assert_eq!(app.active_setlist_entry_id, Some(id_a));
+        app.expanded_param_slots.insert(slot_a);
+        app.push_undo_checkpoint();
+        app.session.master_gain_db = -9.0;
+
+        // Switching to preset B clears previous file undo history, expanded slot state, and updates active entry.
+        app.load_session_from_path(&preset_b);
+        assert_eq!(app.active_setlist_entry_id, Some(id_b));
+        assert!(!app.expanded_param_slots.contains(&slot_a));
+        app.undo();
+        assert!((app.session.master_gain_db - 1.5).abs() < 1e-4);
+
+        // Loading a file outside Config List clears active_setlist_entry_id instead of leaving id_b highlighted.
+        app.load_session_from_path(&outside);
+        assert_eq!(app.active_setlist_entry_id, None);
+
+        // Starting New Config clears external path target so saving won't overwrite `outside`.
+        app.new_session();
+        assert!(app.session_path_input.is_empty());
+        assert_eq!(app.last_saved_session_path, None);
+        assert_eq!(app.active_setlist_entry_id, None);
+        assert_eq!(app.active_config_display_name(), "config");
+
+        // Importing a config file into Config List immediately updates racks & active display name.
+        let imported_id = app.import_and_activate_config_file(preset_a.clone());
+        assert_eq!(app.active_setlist_entry_id, Some(imported_id));
+        assert_eq!(app.session.racks[0].name, "Vocal");
+        assert_eq!(app.active_config_display_name(), "rig_a");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -101,6 +101,29 @@ fn main() -> ExitCode {
 
     audio_core::disable_process_power_throttling();
 
+    #[cfg(windows)]
+    struct MainComStaGuard(bool);
+    #[cfg(windows)]
+    impl Drop for MainComStaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    let _main_com = {
+        let hr = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        MainComStaGuard(hr.is_ok())
+    };
+
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .init();
@@ -199,7 +222,7 @@ fn run_isolated_plugin_scan(path: &Path) -> ExitCode {
     match plugin_host::scan_plugin_file_in_process(path) {
         Ok(descriptors) => match serde_json::to_string(&descriptors) {
             Ok(json) => {
-                println!("{json}");
+                println!("{}{json}", plugin_host::SCAN_JSON_MARKER);
                 ExitCode::SUCCESS
             }
             Err(err) => {

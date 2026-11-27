@@ -1,5 +1,8 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -83,15 +86,26 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
         return None;
     }
 
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for quartet in clean.as_chunks::<4>().0 {
+    let num_quartets = clean.len() / 4;
+    let mut out = Vec::with_capacity(num_quartets * 3);
+    for (q_idx, quartet) in clean.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = q_idx + 1 == num_quartets;
         let mut vals = [0u8; 4];
         let mut pad = 0usize;
+        let mut seen_pad = false;
         for (i, &ch) in quartet.iter().enumerate() {
             if ch == b'=' {
+                // RFC 4648 allows '=' padding only in indices 2..=3 of the final quartet.
+                if !is_last || i < 2 {
+                    return None;
+                }
+                seen_pad = true;
                 pad += 1;
                 vals[i] = 0;
             } else {
+                if seen_pad {
+                    return None;
+                }
                 vals[i] = decode_b64_char(ch)?;
             }
         }
@@ -121,6 +135,15 @@ fn decode_b64_char(byte: u8) -> Option<u8> {
     }
 }
 
+static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn build_unique_temp_path(path: &Path) -> PathBuf {
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut os = path.as_os_str().to_os_string();
+    os.push(format!(".{}.{seq}.tmp", std::process::id()));
+    PathBuf::from(os)
+}
+
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), SessionError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -136,19 +159,36 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), Session
         source,
     })?;
 
-    // Write via temp file before rename so partial writes cannot corrupt saved sessions.
-    let tmp_path = path.with_extension("tmp");
-    fs::write(&tmp_path, json.as_bytes()).map_err(|source| SessionError::IoWrite {
-        path: tmp_path.clone(),
-        source,
-    })?;
+    // Write via a unique temp file before rename so partial writes or concurrent saves never collide.
+    let tmp_path = build_unique_temp_path(path);
+    if let Err(source) = fs::write(&tmp_path, json.as_bytes()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SessionError::IoWrite {
+            path: tmp_path,
+            source,
+        });
+    }
 
-    fs::rename(&tmp_path, path).map_err(|source| SessionError::IoWrite {
+    let mut last_err = None;
+    for attempt in 0..5u32 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == ErrorKind::PermissionDenied && attempt < 4 => {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&tmp_path);
+    Err(SessionError::IoWrite {
         path: path.to_path_buf(),
-        source,
-    })?;
-
-    Ok(())
+        source: last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")),
+    })
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, SessionError> {
@@ -187,6 +227,21 @@ mod tests {
         let decoded = decode_base64(&encoded).expect("valid base64");
         assert_eq!(decoded, payload);
         assert!(decode_base64("not_valid!").is_none());
+        assert!(decode_base64("====").is_none());
+        assert!(decode_base64("A=AA").is_none());
+        assert!(decode_base64("AA=A").is_none());
+        assert!(decode_base64("YW==YWJj").is_none());
+        assert_eq!(decode_base64("YQ==").as_deref(), Some(&b"a"[..]));
+        assert_eq!(decode_base64("YWI=").as_deref(), Some(&b"ab"[..]));
+    }
+
+    #[test]
+    fn unique_temp_paths_do_not_collide_across_extensions() {
+        let p1 = build_unique_temp_path(Path::new("dir/foo.a"));
+        let p2 = build_unique_temp_path(Path::new("dir/foo.b"));
+        let p3 = build_unique_temp_path(Path::new("dir/foo.a"));
+        assert_ne!(p1, p2);
+        assert_ne!(p1, p3);
     }
 
     #[test]

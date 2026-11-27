@@ -15,5 +15,5 @@ pub use error::PluginError;
 pub use instance::{create_plugin_instance, AudioPluginInstance, CreatedPlugin, PluginUiHandle};
 pub use scanner::{
     default_plugin_search_paths, scan_plugin_file_in_process, scan_plugins_detailed,
-    scan_plugins_safe, PluginScanIssue, PluginScanReport,
+    scan_plugins_safe, PluginScanIssue, PluginScanReport, SCAN_JSON_MARKER,
 };

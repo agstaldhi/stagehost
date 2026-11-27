@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use rtrb::{Consumer, Producer};
 use tracing::{info, warn};
-use windows::core::{GUID, HRESULT, HSTRING, PCWSTR};
+use windows::core::{BOOL, GUID, HRESULT, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::Com::{
     CLSIDFromString, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
@@ -17,8 +18,10 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
     KEY_READ, REG_SZ, REG_VALUE_TYPE,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetDesktopWindow, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    DispatchMessageW, EnumThreadWindows, GetDesktopWindow, IsWindowVisible, PeekMessageW,
+    TranslateMessage, MSG, PM_REMOVE,
 };
 
 use crate::graph::{AudioGraphProcessor, AudioTelemetry, EngineCommand, RackMeterSnapshot};
@@ -349,11 +352,17 @@ pub unsafe fn read_asio_channel(
                 dst[i] = f64::from_be_bytes(b) as f32;
             }
         }
-        AsioSampleType::Int32Lsb | AsioSampleType::Int32Lsb24 => unsafe {
+        AsioSampleType::Int32Lsb => unsafe {
             read_scaled_i32_le(src, &mut dst[..count], 1.0 / 2_147_483_648.0);
         },
-        AsioSampleType::Int32Msb | AsioSampleType::Int32Msb24 => unsafe {
+        AsioSampleType::Int32Msb => unsafe {
             read_scaled_i32_be(src, &mut dst[..count], 1.0 / 2_147_483_648.0);
+        },
+        AsioSampleType::Int32Lsb24 => unsafe {
+            read_scaled_i32_le(src, &mut dst[..count], 1.0 / 8_388_608.0);
+        },
+        AsioSampleType::Int32Msb24 => unsafe {
+            read_scaled_i32_be(src, &mut dst[..count], 1.0 / 8_388_608.0);
         },
         AsioSampleType::Int32Lsb16 => unsafe {
             read_scaled_i32_le(src, &mut dst[..count], 1.0 / 32_768.0);
@@ -459,19 +468,25 @@ pub unsafe fn write_asio_channel(
                 bytes[i * 8..i * 8 + 8].copy_from_slice(&(s as f64).to_be_bytes());
             }
         }
-        AsioSampleType::Int32Lsb | AsioSampleType::Int32Lsb24 => {
+        AsioSampleType::Int32Lsb => {
             let bytes = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, count * 4) };
             for (i, &s) in src[..count].iter().enumerate() {
                 let q = (s.clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32;
                 bytes[i * 4..i * 4 + 4].copy_from_slice(&q.to_le_bytes());
             }
         }
-        AsioSampleType::Int32Msb | AsioSampleType::Int32Msb24 => {
+        AsioSampleType::Int32Msb => {
             let bytes = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, count * 4) };
             for (i, &s) in src[..count].iter().enumerate() {
                 let q = (s.clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32;
                 bytes[i * 4..i * 4 + 4].copy_from_slice(&q.to_be_bytes());
             }
+        }
+        AsioSampleType::Int32Lsb24 => {
+            write_scaled_i32_le(dst, &src[..count], 8_388_607.0);
+        }
+        AsioSampleType::Int32Msb24 => {
+            write_scaled_i32_be(dst, &src[..count], 8_388_607.0);
         }
         AsioSampleType::Int32Lsb16 => {
             write_scaled_i32_le(dst, &src[..count], 32_767.0);
@@ -1049,6 +1064,11 @@ pub fn open_asio_control_panel_detached(driver_name: &str) -> Result<(), AudioEr
                         warn!("ASIO controlPanel returned error: {err}");
                     }
                     pump_win32_messages();
+                    let tid = unsafe { GetCurrentThreadId() };
+                    while has_visible_thread_windows(tid) {
+                        std::thread::sleep(Duration::from_millis(25));
+                        pump_win32_messages();
+                    }
                 }
                 Err(err) => {
                     let _ = tx.send(Err(err));
@@ -1061,6 +1081,27 @@ pub fn open_asio_control_panel_detached(driver_name: &str) -> Result<(), AudioEr
         })?;
 
     rx.recv().unwrap_or(Ok(()))
+}
+
+unsafe extern "system" fn check_visible_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if unsafe { IsWindowVisible(hwnd).as_bool() } {
+        let found = unsafe { &mut *(lparam.0 as *mut bool) };
+        *found = true;
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+fn has_visible_thread_windows(thread_id: u32) -> bool {
+    let mut found = false;
+    unsafe {
+        let _ = EnumThreadWindows(
+            thread_id,
+            Some(check_visible_window_cb),
+            LPARAM((&raw mut found) as isize),
+        );
+    }
+    found
 }
 
 fn pump_win32_messages() {
@@ -1093,15 +1134,33 @@ struct AsioRuntimeContext {
     out_l: Vec<f32>,
     out_r: Vec<f32>,
     output_ready_fn: Option<(unsafe extern "system" fn(*mut c_void) -> i32, *mut c_void)>,
-    reset_requested: AtomicBool,
     mmcss_applied: AtomicBool,
 }
 
 static ACTIVE_ASIO_CTX: AtomicPtr<AsioRuntimeContext> = AtomicPtr::new(std::ptr::null_mut());
+static ASIO_RESET_REQUESTED: AtomicBool = AtomicBool::new(false);
+static ASIO_BUFFER_SIZE_CHANGED: AtomicBool = AtomicBool::new(false);
 static CALLBACK_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
+struct CallbackDepthGuard;
+
+impl CallbackDepthGuard {
+    #[inline]
+    fn enter() -> Self {
+        CALLBACK_DEPTH.fetch_add(1, Ordering::Acquire);
+        Self
+    }
+}
+
+impl Drop for CallbackDepthGuard {
+    #[inline]
+    fn drop(&mut self) {
+        CALLBACK_DEPTH.fetch_sub(1, Ordering::Release);
+    }
+}
+
 unsafe extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_process: i32) {
-    CALLBACK_DEPTH.fetch_add(1, Ordering::Acquire);
+    let _depth = CallbackDepthGuard::enter();
     let ctx_ptr = ACTIVE_ASIO_CTX.load(Ordering::Acquire);
     if !ctx_ptr.is_null() {
         let ctx = unsafe { &mut *ctx_ptr };
@@ -1110,14 +1169,12 @@ unsafe extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_proces
         }
         process_asio_switch(ctx, double_buffer_index);
     }
-    CALLBACK_DEPTH.fetch_sub(1, Ordering::Release);
 }
 
 unsafe extern "C" fn asio_sample_rate_did_change(_s_rate: f64) {
-    let ctx_ptr = ACTIVE_ASIO_CTX.load(Ordering::Acquire);
-    if !ctx_ptr.is_null() {
-        let ctx = unsafe { &*ctx_ptr };
-        ctx.reset_requested.store(true, Ordering::Release);
+    let _depth = CallbackDepthGuard::enter();
+    if !ACTIVE_ASIO_CTX.load(Ordering::Acquire).is_null() {
+        ASIO_RESET_REQUESTED.store(true, Ordering::Release);
     }
 }
 
@@ -1127,6 +1184,7 @@ unsafe extern "C" fn asio_message(
     _message: *mut c_void,
     _opt: *mut f64,
 ) -> i32 {
+    let _depth = CallbackDepthGuard::enter();
     match selector {
         K_ASIO_SELECTOR_SUPPORTED => match value {
             K_ASIO_SELECTOR_SUPPORTED
@@ -1139,11 +1197,17 @@ unsafe extern "C" fn asio_message(
             _ => 0,
         },
         K_ASIO_ENGINE_VERSION => 2,
-        K_ASIO_RESET_REQUEST | K_ASIO_BUFFER_SIZE_CHANGE => {
-            let ctx_ptr = ACTIVE_ASIO_CTX.load(Ordering::Acquire);
-            if !ctx_ptr.is_null() {
-                let ctx = unsafe { &*ctx_ptr };
-                ctx.reset_requested.store(true, Ordering::Release);
+        K_ASIO_RESET_REQUEST => {
+            if !ACTIVE_ASIO_CTX.load(Ordering::Acquire).is_null() {
+                ASIO_RESET_REQUESTED.store(true, Ordering::Release);
+            }
+            1
+        }
+        K_ASIO_BUFFER_SIZE_CHANGE => {
+            if !ACTIVE_ASIO_CTX.load(Ordering::Acquire).is_null() {
+                // Guard callbacks against touching driver buffers if the driver shrunk them before restart.
+                ASIO_BUFFER_SIZE_CHANGED.store(true, Ordering::Release);
+                ASIO_RESET_REQUESTED.store(true, Ordering::Release);
             }
             1
         }
@@ -1162,6 +1226,9 @@ unsafe extern "C" fn asio_buffer_switch_time_info(
 }
 
 fn process_asio_switch(ctx: &mut AsioRuntimeContext, double_buffer_index: i32) {
+    if ASIO_BUFFER_SIZE_CHANGED.load(Ordering::Acquire) {
+        return;
+    }
     let buf_idx = usize::from(double_buffer_index != 0);
     let frames = ctx.buffer_frames.min(ctx.in_l.len()).min(ctx.out_l.len());
 
@@ -1275,7 +1342,7 @@ pub struct AsioStartOutcome {
 /// Owns a live ASIO driver instance on a dedicated STA COM control thread.
 pub struct AsioStreamSession {
     ctrl_tx: Sender<AsioCtrlCmd>,
-    join_handle: Option<JoinHandle<()>>,
+    join_handle: Option<JoinHandle<Option<AudioGraphProcessor>>>,
     reset_flag: std::sync::Arc<AtomicBool>,
 }
 
@@ -1292,7 +1359,7 @@ impl AsioStreamSession {
         let join_handle = std::thread::Builder::new()
             .name("stagehost-asio-ctrl".to_string())
             .spawn(move || {
-                run_asio_control_thread(entry, cfg, ready_tx, ctrl_rx, reset_flag_thread);
+                run_asio_control_thread(entry, cfg, ready_tx, ctrl_rx, reset_flag_thread)
             })
             .map_err(|e| AudioError::StreamFailure {
                 context: "spawn_asio_ctrl",
@@ -1316,7 +1383,9 @@ impl AsioStreamSession {
                 metadata,
             }),
             Err(err) => {
-                let _ = join_handle.join();
+                if let Ok(retired_graph) = join_handle.join() {
+                    drop(retired_graph);
+                }
                 Err(err)
             }
         }
@@ -1335,7 +1404,10 @@ impl AsioStreamSession {
     pub fn stop(&mut self) {
         let _ = self.ctrl_tx.send(AsioCtrlCmd::Stop);
         if let Some(handle) = self.join_handle.take() {
-            let _ = handle.join();
+            // Drop returned graph/plugins on caller (main/UI) thread rather than ASIO control thread.
+            if let Ok(retired_graph) = handle.join() {
+                drop(retired_graph);
+            }
         }
     }
 }
@@ -1352,13 +1424,13 @@ fn run_asio_control_thread(
     ready_tx: Sender<Result<(u32, u32, AsioDriverMetadata), AudioError>>,
     ctrl_rx: Receiver<AsioCtrlCmd>,
     reset_flag: std::sync::Arc<AtomicBool>,
-) {
+) -> Option<AudioGraphProcessor> {
     let _com = ComApartmentGuard::init_sta();
     let drv = match AsioComDriver::create_and_init(&entry) {
         Ok(d) => d,
         Err(err) => {
             let _ = ready_tx.send(Err(err));
-            return;
+            return None;
         }
     };
 
@@ -1374,7 +1446,7 @@ fn run_asio_control_thread(
         Ok(m) => m,
         Err(err) => {
             let _ = ready_tx.send(Err(err));
-            return;
+            return None;
         }
     };
     let active_sr = metadata.current_sample_rate;
@@ -1391,7 +1463,7 @@ fn run_asio_control_thread(
             driver_name: entry.display_name,
             detail: "driver reports 0 output channels".to_string(),
         }));
-        return;
+        return None;
     }
 
     let mut buf_infos = Vec::new();
@@ -1455,7 +1527,7 @@ fn run_asio_control_thread(
                 driver_name: entry.display_name,
                 detail: format!("unsupported ASIO sample format: {}", ty.label()),
             }));
-            return;
+            return None;
         }
     }
 
@@ -1479,11 +1551,11 @@ fn run_asio_control_thread(
             }
             if let Err(err2) = drv.create_buffers(&mut buf_infos, active_buf, &callbacks) {
                 let _ = ready_tx.send(Err(err2));
-                return;
+                return None;
             }
         } else {
             let _ = ready_tx.send(Err(err));
-            return;
+            return None;
         }
     }
 
@@ -1508,6 +1580,7 @@ fn run_asio_control_thread(
 
     let max_block = (active_buf as usize).max(2048);
     let mut graph = AudioGraphProcessor::new(active_sr as f64, max_block);
+    graph.prewarm_worker_pool();
     graph.attach_retired_tx(cfg.retired_tx);
     graph.attach_retired_aux_tx(cfg.retired_slot_tx, cfg.retired_params_tx, cfg.retired_cfg_tx);
     graph.attach_tuner_tx(cfg.tuner_tx);
@@ -1527,22 +1600,21 @@ fn run_asio_control_thread(
         out_l: vec![0.0; max_block],
         out_r: vec![0.0; max_block],
         output_ready_fn: Some((out_ready_fn, drv.ptr)),
-        reset_requested: AtomicBool::new(false),
         mmcss_applied: AtomicBool::new(false),
     });
 
+    ASIO_RESET_REQUESTED.store(false, Ordering::Release);
+    ASIO_BUFFER_SIZE_CHANGED.store(false, Ordering::Release);
     let ctx_ptr = Box::into_raw(runtime);
     ACTIVE_ASIO_CTX.store(ctx_ptr, Ordering::Release);
 
     if let Err(err) = drv.start() {
         ACTIVE_ASIO_CTX.store(std::ptr::null_mut(), Ordering::Release);
         wait_callbacks_drained();
-        unsafe {
-            drop(Box::from_raw(ctx_ptr));
-        }
+        let retired_graph = unsafe { Some(Box::from_raw(ctx_ptr).graph) };
         drv.dispose_buffers();
         let _ = ready_tx.send(Err(err));
-        return;
+        return retired_graph;
     }
 
     info!(
@@ -1553,12 +1625,11 @@ fn run_asio_control_thread(
 
     loop {
         pump_win32_messages();
-        let ctx_ref = unsafe { &*ctx_ptr };
-        if ctx_ref.reset_requested.swap(false, Ordering::AcqRel) {
+        if ASIO_RESET_REQUESTED.swap(false, Ordering::AcqRel) {
             reset_flag.store(true, Ordering::Release);
         }
 
-        match ctrl_rx.recv_timeout(Duration::from_millis(80)) {
+        match ctrl_rx.recv_timeout(Duration::from_millis(20)) {
             Ok(AsioCtrlCmd::OpenControlPanel) => {
                 if let Err(err) = drv.control_panel() {
                     warn!("ASIO controlPanel returned error: {err}");
@@ -1572,11 +1643,11 @@ fn run_asio_control_thread(
     drv.stop();
     ACTIVE_ASIO_CTX.store(std::ptr::null_mut(), Ordering::Release);
     wait_callbacks_drained();
+    ASIO_BUFFER_SIZE_CHANGED.store(false, Ordering::Release);
     drv.dispose_buffers();
-    unsafe {
-        drop(Box::from_raw(ctx_ptr));
-    }
+    let retired_graph = unsafe { Box::from_raw(ctx_ptr).graph };
     info!("Stopped ASIO driver '{}'", entry.display_name);
+    Some(retired_graph)
 }
 
 fn wait_callbacks_drained() {
@@ -1625,6 +1696,14 @@ mod tests {
         }
         for (a, b) in src.iter().zip(dst.iter()) {
             assert!((a - b).abs() < 1e-6, "Int32 mismatch {a} vs {b}");
+        }
+
+        unsafe {
+            write_asio_channel(i32_buf.as_mut_ptr() as *mut c_void, AsioSampleType::Int32Lsb24, &src, 5);
+            read_asio_channel(i32_buf.as_ptr() as *const c_void, AsioSampleType::Int32Lsb24, &mut dst, 5);
+        }
+        for (a, b) in src.iter().zip(dst.iter()) {
+            assert!((a - b).abs() < 1e-5, "Int32Lsb24 mismatch {a} vs {b}");
         }
 
         let mut f32_buf = [0.0f32; 5];

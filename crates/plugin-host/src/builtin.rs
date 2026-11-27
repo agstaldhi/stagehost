@@ -140,6 +140,13 @@ impl AudioPluginInstance for StereoChorusDelayPlugin {
             _ => {}
         }
     }
+
+    fn reset_dsp(&mut self) {
+        self.delay_l.fill(0.0);
+        self.delay_r.fill(0.0);
+        self.write_pos = 0;
+        self.lfo_phase = 0.0;
+    }
 }
 
 /// Output gain and soft-knee safety limiter.
@@ -452,6 +459,12 @@ impl AudioPluginInstance for ThreeBandEqPlugin {
         }
         self.recompute_filters();
     }
+
+    fn reset_dsp(&mut self) {
+        self.low.reset();
+        self.mid.reset();
+        self.high.reset();
+    }
 }
 
 /// Stereo-linked noise gate and compressor for live vocal and instrument dynamics control.
@@ -654,6 +667,11 @@ impl AudioPluginInstance for DynamicsGateCompPlugin {
             4 => self.sc_listen = value.clamp(0.0, 1.0),
             _ => {}
         }
+    }
+
+    fn reset_dsp(&mut self) {
+        self.env = 0.0;
+        self.gate_gain = 1.0;
     }
 }
 
@@ -897,6 +915,29 @@ impl AudioPluginInstance for StereoReverbPlugin {
             _ => {}
         }
     }
+
+    fn reset_dsp(&mut self) {
+        self.pre_delay_buf.fill(0.0);
+        self.pre_delay_write = 0;
+        for c in &mut self.combs_l {
+            c.buf.fill(0.0);
+            c.idx = 0;
+            c.filter_store = 0.0;
+        }
+        for c in &mut self.combs_r {
+            c.buf.fill(0.0);
+            c.idx = 0;
+            c.filter_store = 0.0;
+        }
+        for ap in &mut self.allpasses_l {
+            ap.buf.fill(0.0);
+            ap.idx = 0;
+        }
+        for ap in &mut self.allpasses_r {
+            ap.buf.fill(0.0);
+            ap.idx = 0;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1044,5 +1085,10 @@ mod tests {
             tail_peak = tail_peak.max(out_l.iter().fold(0.0f32, |a, &b| a.max(b.abs())));
         }
         assert!(tail_peak > 0.005, "expected reverb tail, got {tail_peak}");
+
+        rev.reset_dsp();
+        rev.process(&[&silence, &silence], &mut [&mut out_l, &mut out_r]);
+        let post_reset_peak = out_l.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert_eq!(post_reset_peak, 0.0, "expected silent tail immediately after reset_dsp");
     }
 }

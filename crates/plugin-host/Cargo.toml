@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 session-core = { path = "../session-core" }
 clap-sys.workspace = true
+rtrb.workspace = true
 vst3.workspace = true
 libloading.workspace = true
 serde.workspace = true

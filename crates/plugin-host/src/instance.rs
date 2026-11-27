@@ -47,6 +47,9 @@ pub trait AudioPluginInstance: Send {
     fn latency_samples(&self) -> u32 {
         0
     }
+
+    /// Clears internal delay/reverb/filter tails without reallocating buffers (real-time safe for Panic).
+    fn reset_dsp(&mut self) {}
 }
 
 /// Main-thread UI and preset-state handle paired with an external VST3/CLAP instance.
@@ -56,6 +59,9 @@ pub trait PluginUiHandle {
     fn open_editor(&mut self, parent_hwnd: isize) -> Result<(), PluginError>;
 
     fn close_editor(&mut self);
+
+    /// Periodic main-thread maintenance for open plugin GUIs (VST2 `effEditIdle`, CLAP `on_main_thread`).
+    fn idle(&mut self) {}
 
     fn preferred_size(&self) -> Option<(u32, u32)> {
         None

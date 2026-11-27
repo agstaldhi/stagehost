@@ -504,6 +504,8 @@ pub struct HostPreferences {
     pub startup_config_path: Option<PathBuf>,
     pub last_session_path: Option<PathBuf>,
     pub last_setlist_path: Option<PathBuf>,
+    #[serde(default)]
+    pub config_list: SetList,
 }
 
 impl Default for HostPreferences {
@@ -534,6 +536,7 @@ impl Default for HostPreferences {
             startup_config_path: None,
             last_session_path: None,
             last_setlist_path: None,
+            config_list: SetList::default(),
         }
     }
 }

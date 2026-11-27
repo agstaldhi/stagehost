@@ -2198,6 +2198,7 @@ version = "0.1.0"
 dependencies = [
  "clap-sys",
  "libloading 0.9.1",
+ "rtrb",
  "serde",
  "serde_json",
  "session-core",

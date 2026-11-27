@@ -58,7 +58,8 @@ impl StageTuner {
     pub fn push_samples(&mut self, left: &[f32], right: &[f32]) -> TunerReading {
         let frames = left.len().min(right.len());
         for i in 0..frames {
-            self.buf[self.write_pos] = 0.5 * (left[i] + right[i]);
+            let mono = 0.5 * (left[i] + right[i]);
+            self.buf[self.write_pos] = if mono.is_finite() { mono } else { 0.0 };
             self.write_pos += 1;
             if self.write_pos >= self.buf.len() {
                 self.write_pos = 0;
@@ -72,7 +73,7 @@ impl StageTuner {
         let n = self.buf.len();
         let energy: f32 = self.buf.iter().map(|&x| x * x).sum();
         let rms = (energy / (n as f32)).sqrt();
-        if rms < 0.008 {
+        if !rms.is_finite() || rms < 0.008 {
             return TunerReading::default();
         }
 
@@ -100,7 +101,7 @@ impl StageTuner {
             }
         }
 
-        if max_nsdf < 0.65 {
+        if !max_nsdf.is_finite() || max_nsdf < 0.65 {
             return TunerReading::default();
         }
 
@@ -111,8 +112,14 @@ impl StageTuner {
         };
 
         let refined_tau = parabolic_peak(&self.nsdf, tau, min_tau, max_tau);
+        if !refined_tau.is_finite() || refined_tau <= 0.0 {
+            return TunerReading::default();
+        }
         let freq_hz = (self.sample_rate / refined_tau) as f32;
         let midi_f = 69.0 + 12.0 * (freq_hz / 440.0).log2();
+        if !freq_hz.is_finite() || !midi_f.is_finite() {
+            return TunerReading::default();
+        }
         let midi_note = midi_f.round() as i16;
         let cents = (midi_f - (midi_note as f32)) * 100.0;
 
@@ -188,5 +195,15 @@ mod tests {
         assert!(e2.active);
         assert_eq!(format_midi_note(e2.midi_note), "E2");
         assert!(e2.cents.abs() < 5.0, "expected <5 cents on E2, got {}", e2.cents);
+    }
+
+    #[test]
+    fn tuner_sanitizes_non_finite_input_samples() {
+        let mut tuner = StageTuner::new(48_000.0);
+        let bad = vec![f32::NAN; 2048];
+        let reading = tuner.push_samples(&bad, &bad);
+        assert!(!reading.active);
+        assert_eq!(reading.freq_hz, 0.0);
+        assert_eq!(reading.cents, 0.0);
     }
 }

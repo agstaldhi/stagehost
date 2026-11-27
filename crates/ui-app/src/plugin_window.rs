@@ -50,6 +50,14 @@ impl PluginEditorWindows {
         }
     }
 
+    /// Destroys a user-closed editor HWND after the plugin's `close_editor()` has detached.
+    pub fn finish_close(&mut self, rack_id: Uuid, slot_id: Uuid) {
+        #[cfg(windows)]
+        self.imp.finish_close(rack_id, slot_id);
+        #[cfg(not(windows))]
+        let _ = (rack_id, slot_id);
+    }
+
     /// Resizes an open editor host window so its client area matches the plugin's requested size.
     pub fn resize_client_area(&mut self, rack_id: Uuid, slot_id: Uuid, width: u32, height: u32) {
         #[cfg(windows)]
@@ -80,6 +88,8 @@ impl PluginEditorWindows {
 #[cfg(windows)]
 mod win32_imp {
     use super::HashMap;
+    use std::cell::RefCell;
+    use std::collections::HashSet;
     use std::sync::Once;
     use uuid::Uuid;
     use windows::core::{w, PCWSTR};
@@ -88,16 +98,21 @@ mod win32_imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
         IsWindow, RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW,
-        CS_VREDRAW, CW_USEDEFAULT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WM_CLOSE,
-        WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        CS_VREDRAW, CW_USEDEFAULT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+        WM_CLOSE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
 
     const CLASS_NAME: PCWSTR = w!("StageHostPluginEditorWindow");
     static REGISTER_CLASS: Once = Once::new();
 
+    thread_local! {
+        static PENDING_CLOSE_HWNDS: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
+    }
+
     #[derive(Default)]
     pub struct Win32EditorHost {
         pub handles: HashMap<(Uuid, Uuid), (HWND, u32, u32)>,
+        pub closing_handles: HashMap<(Uuid, Uuid), HWND>,
     }
 
     impl Win32EditorHost {
@@ -204,24 +219,53 @@ mod win32_imp {
                     let _ = unsafe { DestroyWindow(hwnd) };
                 }
             }
+            if let Some(hwnd) = self.closing_handles.remove(&(rack_id, slot_id)) {
+                if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                }
+            }
         }
 
         pub fn poll_closed(&mut self) -> Vec<(Uuid, Uuid)> {
             // winit pumps Win32 messages for all HWNDs created on the UI thread; draining
             // PeekMessageW(None) inside RedrawRequested steals mouse/key events from eframe.
+            let pending = PENDING_CLOSE_HWNDS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
             let mut closed = Vec::new();
+            let mut to_closing = Vec::new();
             self.handles.retain(|&key, &mut (hwnd, _, _)| {
                 let alive = unsafe { IsWindow(Some(hwnd)).as_bool() };
                 if !alive {
                     closed.push(key);
+                    false
+                } else if pending.contains(&(hwnd.0 as isize)) {
+                    to_closing.push((key, hwnd));
+                    closed.push(key);
+                    false
+                } else {
+                    true
                 }
-                alive
             });
+            for (key, hwnd) in to_closing {
+                self.closing_handles.insert(key, hwnd);
+            }
             closed
+        }
+
+        pub fn finish_close(&mut self, rack_id: Uuid, slot_id: Uuid) {
+            if let Some(hwnd) = self.closing_handles.remove(&(rack_id, slot_id)) {
+                if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                }
+            }
         }
 
         pub fn close_all(&mut self) {
             for (_, (hwnd, _, _)) in self.handles.drain() {
+                if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                }
+            }
+            for (_, hwnd) in self.closing_handles.drain() {
                 if unsafe { IsWindow(Some(hwnd)).as_bool() } {
                     let _ = unsafe { DestroyWindow(hwnd) };
                 }
@@ -269,7 +313,12 @@ mod win32_imp {
         lparam: LPARAM,
     ) -> LRESULT {
         if msg == WM_CLOSE {
-            let _ = unsafe { DestroyWindow(hwnd) };
+            // Hide immediately and defer DestroyWindow until after PluginUiHandle::close_editor()
+            // detaches the hosted VST3/CLAP/VST2 child view cleanly.
+            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            PENDING_CLOSE_HWNDS.with(|cell| {
+                cell.borrow_mut().insert(hwnd.0 as isize);
+            });
             return LRESULT(0);
         }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

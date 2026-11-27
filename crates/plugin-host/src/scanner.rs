@@ -13,6 +13,8 @@ use crate::vst3_host;
 use crate::{PluginDescriptor, PluginError};
 
 const SCAN_WORKER_TIMEOUT: Duration = Duration::from_secs(10);
+pub const SCAN_JSON_MARKER: &str = "STAGEHOST_SCAN_JSON:";
+const MAX_SCAN_DIR_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginScanIssue {
@@ -74,9 +76,17 @@ pub fn scan_plugins_detailed(search_dirs: &[PathBuf]) -> PluginScanReport {
         succeeded_files: 0,
     };
     let mut seen_paths = HashSet::new();
+    let mut visited_dirs = HashSet::new();
     let mut candidates = Vec::new();
     for dir in search_dirs {
-        collect_plugin_files(dir, &mut seen_paths, &mut candidates, &mut report.issues);
+        collect_plugin_files(
+            dir,
+            0,
+            &mut visited_dirs,
+            &mut seen_paths,
+            &mut candidates,
+            &mut report.issues,
+        );
     }
     report.candidate_files = candidates.len();
     if candidates.is_empty() {
@@ -228,7 +238,13 @@ fn scan_in_child_process(path: &Path) -> Result<Vec<PluginDescriptor>, PluginSca
         });
     }
 
-    serde_json::from_str::<Vec<PluginDescriptor>>(stdout.trim()).map_err(|e| PluginScanIssue {
+    let json_payload = stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix(SCAN_JSON_MARKER))
+        .unwrap_or_else(|| stdout.trim());
+
+    serde_json::from_str::<Vec<PluginDescriptor>>(json_payload).map_err(|e| PluginScanIssue {
         path: path.to_path_buf(),
         reason: format!("invalid JSON from scanner worker: {e}"),
         timed_out: false,
@@ -246,10 +262,19 @@ fn read_pipe_string(pipe: Option<impl Read>) -> String {
 
 fn collect_plugin_files(
     dir: &Path,
+    depth: usize,
+    visited_dirs: &mut HashSet<PathBuf>,
     seen: &mut HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
     issues: &mut Vec<PluginScanIssue>,
 ) {
+    if depth > MAX_SCAN_DIR_DEPTH {
+        return;
+    }
+    let canonical_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited_dirs.insert(canonical_dir) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -262,18 +287,20 @@ fn collect_plugin_files(
 
         if matches!(ext.as_deref(), Some("clap") | Some("vst3")) {
             // Note: on Windows a .vst3 can be either a DLL file or a bundle directory.
-            if seen.insert(path.clone()) {
+            let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.insert(canon) {
                 out.push(path);
             }
         } else if ext.as_deref() == Some("dll") && path.is_file() {
+            let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             match vst2_host::inspect_dll_vst2_candidate(&path) {
                 Ok(Vst2DllCheck::Supported64Bit) => {
-                    if seen.insert(path.clone()) {
+                    if seen.insert(canon) {
                         out.push(path);
                     }
                 }
                 Ok(Vst2DllCheck::Unsupported32Bit) => {
-                    if seen.insert(path.clone()) {
+                    if seen.insert(canon) {
                         issues.push(PluginScanIssue {
                             path,
                             reason: "32-bit x86 VST2 DLL not supported in 64-bit host".to_string(),
@@ -286,7 +313,7 @@ fn collect_plugin_files(
                 }
             }
         } else if path.is_dir() {
-            collect_plugin_files(&path, seen, out, issues);
+            collect_plugin_files(&path, depth + 1, visited_dirs, seen, out, issues);
         }
     }
 }

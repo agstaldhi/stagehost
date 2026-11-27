@@ -138,7 +138,7 @@ mod win32_imp {
     use std::cell::RefCell;
     use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
     use std::thread::{self, JoinHandle};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use session_core::KeyComboSpec;
     use tracing::warn;
@@ -156,7 +156,6 @@ mod win32_imp {
 
     use super::{vk_to_key_name, UiWakeSignal};
 
-    const STALE_KEY_TIMEOUT: Duration = Duration::from_millis(1500);
     const HOOK_QUEUE_CAPACITY: usize = 64;
 
     pub(super) struct PressedKeyTracker {
@@ -175,11 +174,7 @@ mod win32_imp {
             let Some(slot) = self.slots.get_mut(idx) else {
                 return true;
             };
-            let prev = slot.replace(now);
-            match prev {
-                None => true,
-                Some(ts) => now.duration_since(ts) >= STALE_KEY_TIMEOUT,
-            }
+            slot.replace(now).is_none()
         }
 
         pub(super) fn record_release(&mut self, vk: u32) {

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::process::Command;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, Device, Host, SampleFormat, Stream, StreamConfig};
+use cpal::{BufferSize, Device, Host, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 use rtrb::{Consumer, Producer, RingBuffer};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -205,10 +205,10 @@ impl AudioEngine {
         let (cmd_tx, cmd_rx) = RingBuffer::<EngineCommand>::new(256);
         let (telemetry_tx, telemetry_rx) = RingBuffer::<AudioTelemetry>::new(64);
         let (rack_meters_tx, rack_meters_rx) = RingBuffer::<RackMeterSnapshot>::new(256);
-        let (retired_tx, retired_rx) = RingBuffer::<Vec<LiveRack>>::new(16);
-        let (retired_slot_tx, retired_slot_rx) = RingBuffer::<Box<LiveSlot>>::new(32);
-        let (retired_params_tx, retired_params_rx) = RingBuffer::<Box<LiveSessionParams>>::new(64);
-        let (retired_cfg_tx, retired_cfg_rx) = RingBuffer::<Box<session_core::SessionConfig>>::new(16);
+        let (retired_tx, retired_rx) = RingBuffer::<Vec<LiveRack>>::new(64);
+        let (retired_slot_tx, retired_slot_rx) = RingBuffer::<Box<LiveSlot>>::new(128);
+        let (retired_params_tx, retired_params_rx) = RingBuffer::<Box<LiveSessionParams>>::new(128);
+        let (retired_cfg_tx, retired_cfg_rx) = RingBuffer::<Box<session_core::SessionConfig>>::new(64);
         let (tuner_tx, tuner_rx) = RingBuffer::<f32>::new(8192);
 
         let outcome = AsioStreamSession::start(AsioStartConfig {
@@ -264,13 +264,13 @@ impl AudioEngine {
         let buffer_frames = requested_buffer_frames.unwrap_or(256);
         let channels = default_cfg.channels().max(2);
 
-        let (cmd_tx, mut cmd_rx) = RingBuffer::<EngineCommand>::new(256);
-        let (mut telemetry_tx, telemetry_rx) = RingBuffer::<AudioTelemetry>::new(64);
+        let (cmd_tx, cmd_rx) = RingBuffer::<EngineCommand>::new(256);
+        let (telemetry_tx, telemetry_rx) = RingBuffer::<AudioTelemetry>::new(64);
         let (rack_meters_tx, rack_meters_rx) = RingBuffer::<RackMeterSnapshot>::new(256);
-        let (retired_tx, retired_rx) = RingBuffer::<Vec<LiveRack>>::new(16);
-        let (retired_slot_tx, retired_slot_rx) = RingBuffer::<Box<LiveSlot>>::new(32);
-        let (retired_params_tx, retired_params_rx) = RingBuffer::<Box<LiveSessionParams>>::new(64);
-        let (retired_cfg_tx, retired_cfg_rx) = RingBuffer::<Box<session_core::SessionConfig>>::new(16);
+        let (retired_tx, retired_rx) = RingBuffer::<Vec<LiveRack>>::new(64);
+        let (retired_slot_tx, retired_slot_rx) = RingBuffer::<Box<LiveSlot>>::new(128);
+        let (retired_params_tx, retired_params_rx) = RingBuffer::<Box<LiveSessionParams>>::new(128);
+        let (retired_cfg_tx, retired_cfg_rx) = RingBuffer::<Box<session_core::SessionConfig>>::new(64);
         let (tuner_tx, tuner_rx) = RingBuffer::<f32>::new(8192);
 
         let ring_frames = (buffer_frames as usize * 8).max(4096);
@@ -285,15 +285,27 @@ impl AudioEngine {
 
         let max_block = buffer_frames.max(2048) as usize;
         let mut graph = AudioGraphProcessor::new(sample_rate as f64, max_block);
+        graph.prewarm_worker_pool();
         graph.attach_retired_tx(retired_tx);
         graph.attach_retired_aux_tx(retired_slot_tx, retired_params_tx, retired_cfg_tx);
         graph.attach_tuner_tx(tuner_tx);
 
-        let mut in_resampler = InputReader::new(in_ring_rx, in_sample_rate, sample_rate, max_block);
-        let mut out_l = vec![0.0f32; max_block];
-        let mut out_r = vec![0.0f32; max_block];
-        let mut rack_meter_tx_opt = Some(rack_meters_tx);
-        let mut decimator = TelemetryDecimator::new(sample_rate);
+        let in_resampler = InputReader::new(in_ring_rx, in_sample_rate, sample_rate, max_block);
+        let out_l = vec![0.0f32; max_block];
+        let out_r = vec![0.0f32; max_block];
+        let rack_meter_tx_opt = Some(rack_meters_tx);
+        let decimator = TelemetryDecimator::new(sample_rate);
+        let output_state = WasapiOutputState {
+            channels: channels as usize,
+            graph,
+            cmd_rx,
+            telemetry_tx,
+            rack_meters_tx: rack_meter_tx_opt,
+            decimator,
+            in_resampler,
+            out_l,
+            out_r,
+        };
 
         let stream_config = StreamConfig {
             channels,
@@ -302,39 +314,66 @@ impl AudioEngine {
         };
         let stream_name = device_name.clone();
         let build_res = match default_cfg.sample_format() {
-            SampleFormat::F32 => device.build_output_stream(
+            SampleFormat::F32 => build_wasapi_output_stream::<f32, _>(
+                &device,
                 stream_config,
-                move |data: &mut [f32], _| {
-                    ensure_pro_audio_for_current_thread();
-                    run_audio_callback_f32(
-                        data,
-                        channels as usize,
-                        &mut graph,
-                        &mut cmd_rx,
-                        &mut telemetry_tx,
-                        &mut rack_meter_tx_opt,
-                        &mut decimator,
-                        &mut in_resampler,
-                        &mut out_l,
-                        &mut out_r,
-                    );
-                },
-                move |err| {
-                    error!("Audio output stream error on '{stream_name}': {err}");
-                },
-                None,
+                stream_name,
+                output_state,
+                |s| s,
+            ),
+            SampleFormat::F64 => build_wasapi_output_stream::<f64, _>(
+                &device,
+                stream_config,
+                stream_name,
+                output_state,
+                f64::from,
+            ),
+            SampleFormat::I16 => build_wasapi_output_stream::<i16, _>(
+                &device,
+                stream_config,
+                stream_name,
+                output_state,
+                |s| i16::from_sample(s.clamp(-1.0, 1.0)),
+            ),
+            SampleFormat::I24 => build_wasapi_output_stream::<cpal::I24, _>(
+                &device,
+                stream_config,
+                stream_name,
+                output_state,
+                |s| cpal::I24::from_sample(s.clamp(-1.0, 1.0)),
+            ),
+            SampleFormat::I32 => build_wasapi_output_stream::<i32, _>(
+                &device,
+                stream_config,
+                stream_name,
+                output_state,
+                |s| i32::from_sample(s.clamp(-1.0, 1.0)),
+            ),
+            SampleFormat::U16 => build_wasapi_output_stream::<u16, _>(
+                &device,
+                stream_config,
+                stream_name,
+                output_state,
+                |s| u16::from_sample(s.clamp(-1.0, 1.0)),
+            ),
+            SampleFormat::U8 => build_wasapi_output_stream::<u8, _>(
+                &device,
+                stream_config,
+                stream_name,
+                output_state,
+                |s| u8::from_sample(s.clamp(-1.0, 1.0)),
             ),
             other => {
                 return Err(AudioError::ConfigQuery {
                     device_name,
-                    detail: format!("unsupported sample format {other:?}; expected F32"),
+                    detail: format!("unsupported sample format {other:?}"),
                 });
             }
         };
 
-        let stream = build_res.map_err(|e| AudioError::StreamFailure {
+        let stream = build_res.map_err(|detail| AudioError::StreamFailure {
             context: "build_output_stream",
-            detail: e.to_string(),
+            detail,
         })?;
         let mut input_active = false;
         if let Some(ref in_s) = input_stream {
@@ -405,6 +444,8 @@ impl AudioEngine {
         self.retired_params_rx = None;
         self.retired_cfg_rx = None;
         self.tuner_rx = None;
+        self.active_device_name.clear();
+        self.active_input_device_name.clear();
         self.active_driver_notes = None;
     }
 
@@ -463,18 +504,21 @@ impl AudioEngine {
         }
     }
 
-    /// Probes driver capabilities and technical notes for the selected driver.
-    pub fn query_driver_notes(&self, selected_driver: Option<&str>) -> Result<DriverNotes, AudioError> {
-        if let Some(live) = &self.active_driver_notes {
-            if let Some(sel) = selected_driver {
-                if live.title == sel {
-                    return Ok(live.clone());
-                }
-            } else if self.is_running() {
-                return Ok(live.clone());
+    /// Returns cached notes for the active driver without probing, if they match `selected_driver`.
+    pub fn try_active_driver_notes(&self, selected_driver: Option<&str>) -> Option<DriverNotes> {
+        let live = self.active_driver_notes.as_ref()?;
+        if let Some(sel) = selected_driver {
+            if live.title == sel {
+                return Some(live.clone());
             }
+        } else if self.is_running() {
+            return Some(live.clone());
         }
+        None
+    }
 
+    /// Probes driver capabilities and technical notes for the selected driver without engine state.
+    pub fn probe_driver_notes(selected_driver: Option<&str>) -> Result<DriverNotes, AudioError> {
         let (backend, parsed_name) = parse_driver_selection(selected_driver);
         match backend {
             AudioDriverBackend::Asio => {
@@ -495,6 +539,14 @@ impl AudioEngine {
                 ))
             }
         }
+    }
+
+    /// Probes driver capabilities and technical notes for the selected driver.
+    pub fn query_driver_notes(&self, selected_driver: Option<&str>) -> Result<DriverNotes, AudioError> {
+        if let Some(live) = self.try_active_driver_notes(selected_driver) {
+            return Ok(live);
+        }
+        Self::probe_driver_notes(selected_driver)
     }
 
     pub fn active_sample_rate(&self) -> u32 {
@@ -693,7 +745,7 @@ fn try_start_input_stream(
     preferred_input: Option<&str>,
     target_sample_rate: u32,
     buffer_frames: u32,
-    mut ring_tx: Producer<[f32; 2]>,
+    ring_tx: Producer<[f32; 2]>,
 ) -> Result<(Option<Stream>, String, u32), AudioError> {
     let device_opt = if let Some(target) = preferred_input {
         let found = host
@@ -748,26 +800,44 @@ fn try_start_input_stream(
     let ch_count = channels as usize;
 
     let build_res = match default_cfg.sample_format() {
-        SampleFormat::F32 => device.build_input_stream(
+        SampleFormat::F32 => {
+            build_wasapi_input_stream::<f32, _>(&device, stream_cfg, err_name, ch_count, ring_tx, |s| s)
+        }
+        SampleFormat::F64 => {
+            build_wasapi_input_stream::<f64, _>(&device, stream_cfg, err_name, ch_count, ring_tx, |s| {
+                s as f32
+            })
+        }
+        SampleFormat::I16 => {
+            build_wasapi_input_stream::<i16, _>(&device, stream_cfg, err_name, ch_count, ring_tx, |s| {
+                s.to_sample::<f32>()
+            })
+        }
+        SampleFormat::I24 => build_wasapi_input_stream::<cpal::I24, _>(
+            &device,
             stream_cfg,
-            move |data: &[f32], _| {
-                ensure_pro_audio_for_current_thread();
-                push_captured_samples(data, ch_count, &mut ring_tx);
-            },
-            move |err| error!("Audio input stream error on '{err_name}': {err}"),
-            None,
+            err_name,
+            ch_count,
+            ring_tx,
+            |s| s.to_sample::<f32>(),
         ),
-        SampleFormat::I16 => device.build_input_stream(
-            stream_cfg,
-            move |data: &[i16], _| {
-                ensure_pro_audio_for_current_thread();
-                push_captured_samples_i16(data, ch_count, &mut ring_tx);
-            },
-            move |err| error!("Audio input stream error on '{err_name}': {err}"),
-            None,
-        ),
+        SampleFormat::I32 => {
+            build_wasapi_input_stream::<i32, _>(&device, stream_cfg, err_name, ch_count, ring_tx, |s| {
+                s.to_sample::<f32>()
+            })
+        }
+        SampleFormat::U16 => {
+            build_wasapi_input_stream::<u16, _>(&device, stream_cfg, err_name, ch_count, ring_tx, |s| {
+                s.to_sample::<f32>()
+            })
+        }
+        SampleFormat::U8 => {
+            build_wasapi_input_stream::<u8, _>(&device, stream_cfg, err_name, ch_count, ring_tx, |s| {
+                s.to_sample::<f32>()
+            })
+        }
         other => {
-            let msg = format!("unsupported input sample format {other:?}; expected F32 or I16");
+            let msg = format!("unsupported input sample format {other:?}");
             if preferred_input.is_some() {
                 return Err(AudioError::ConfigQuery {
                     device_name,
@@ -781,43 +851,53 @@ fn try_start_input_stream(
 
     match build_res {
         Ok(stream) => Ok((Some(stream), device_name, capture_sr)),
-        Err(err) => {
+        Err(detail) => {
             if preferred_input.is_some() {
                 Err(AudioError::StreamFailure {
                     context: "build_input_stream",
-                    detail: err.to_string(),
+                    detail,
                 })
             } else {
-                warn!("Running output-only; failed to open default input '{device_name}': {err}");
+                warn!("Running output-only; failed to open default input '{device_name}': {detail}");
                 Ok((None, String::new(), target_sample_rate))
             }
         }
     }
 }
 
-fn push_captured_samples(interleaved: &[f32], channels: usize, tx: &mut Producer<[f32; 2]>) {
-    for chunk in interleaved.chunks_exact(channels.max(1)) {
-        let l = chunk[0];
-        let r = if chunk.len() > 1 { chunk[1] } else { l };
-        if tx.push([l, r]).is_err() {
-            break;
-        }
-    }
-}
-
-fn push_captured_samples_i16(interleaved: &[i16], channels: usize, tx: &mut Producer<[f32; 2]>) {
-    const INV_I16: f32 = 1.0 / 32768.0;
-    for chunk in interleaved.chunks_exact(channels.max(1)) {
-        let l = (chunk[0] as f32) * INV_I16;
-        let r = if chunk.len() > 1 {
-            (chunk[1] as f32) * INV_I16
-        } else {
-            l
-        };
-        if tx.push([l, r]).is_err() {
-            break;
-        }
-    }
+fn build_wasapi_input_stream<S, F>(
+    device: &Device,
+    stream_cfg: StreamConfig,
+    err_name: String,
+    channels: usize,
+    mut tx: Producer<[f32; 2]>,
+    mut to_f32: F,
+) -> Result<Stream, String>
+where
+    S: SizedSample,
+    F: FnMut(S) -> f32 + Send + 'static,
+{
+    device
+        .build_input_stream(
+            stream_cfg,
+            move |data: &[S], _| {
+                ensure_pro_audio_for_current_thread();
+                for chunk in data.chunks_exact(channels.max(1)) {
+                    let l = to_f32(chunk[0]);
+                    let r = if chunk.len() > 1 {
+                        to_f32(chunk[1])
+                    } else {
+                        l
+                    };
+                    if tx.push([l, r]).is_err() {
+                        break;
+                    }
+                }
+            },
+            move |err| error!("Audio input stream error on '{err_name}': {err}"),
+            None,
+        )
+        .map_err(|e| e.to_string())
 }
 
 struct InputReader {
@@ -899,16 +979,30 @@ impl InputReader {
             return;
         }
 
+        let mut had_audio = false;
+        let mut needed_pop = false;
         for i in 0..count {
             while self.frac >= 1.0 {
+                needed_pop = true;
                 self.prev = self.curr;
-                self.curr = self.rx.pop().unwrap_or([0.0, 0.0]);
+                match self.rx.pop() {
+                    Ok(frame) => {
+                        self.curr = frame;
+                        had_audio = true;
+                    }
+                    Err(_) => {
+                        self.curr = [0.0, 0.0];
+                    }
+                }
                 self.frac -= 1.0;
             }
             let t = self.frac as f32;
             self.buf_l[i] = self.prev[0] + (self.curr[0] - self.prev[0]) * t;
             self.buf_r[i] = self.prev[1] + (self.curr[1] - self.prev[1]) * t;
             self.frac += self.step_ratio;
+        }
+        if needed_pop && !had_audio {
+            self.primed = false;
         }
     }
 }
@@ -1000,45 +1094,84 @@ pub(crate) fn process_graph_block(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_audio_callback_f32(
-    interleaved_out: &mut [f32],
+struct WasapiOutputState {
     channels: usize,
-    graph: &mut AudioGraphProcessor,
-    cmd_rx: &mut Consumer<EngineCommand>,
-    telemetry_tx: &mut Producer<AudioTelemetry>,
-    rack_meters_tx: &mut Option<Producer<RackMeterSnapshot>>,
-    decimator: &mut TelemetryDecimator,
-    input_reader: &mut InputReader,
-    out_l: &mut [f32],
-    out_r: &mut [f32],
-) {
-    let frames = (interleaved_out.len() / channels.max(1)).min(out_l.len());
-    input_reader.pull_block(frames);
+    graph: AudioGraphProcessor,
+    cmd_rx: Consumer<EngineCommand>,
+    telemetry_tx: Producer<AudioTelemetry>,
+    rack_meters_tx: Option<Producer<RackMeterSnapshot>>,
+    decimator: TelemetryDecimator,
+    in_resampler: InputReader,
+    out_l: Vec<f32>,
+    out_r: Vec<f32>,
+}
+
+fn build_wasapi_output_stream<S, F>(
+    device: &Device,
+    stream_config: StreamConfig,
+    stream_name: String,
+    mut state: WasapiOutputState,
+    mut from_f32: F,
+) -> Result<Stream, String>
+where
+    S: SizedSample,
+    F: FnMut(f32) -> S + Send + 'static,
+{
+    device
+        .build_output_stream(
+            stream_config,
+            move |data: &mut [S], _| {
+                ensure_pro_audio_for_current_thread();
+                run_audio_callback_typed(data, &mut state, &mut from_f32);
+            },
+            move |err| {
+                error!("Audio output stream error on '{stream_name}': {err}");
+            },
+            None,
+        )
+        .map_err(|e| e.to_string())
+}
+
+fn run_audio_callback_typed<S, F>(
+    interleaved_out: &mut [S],
+    state: &mut WasapiOutputState,
+    from_f32: &mut F,
+) where
+    S: SizedSample,
+    F: FnMut(f32) -> S,
+{
+    let channels = state.channels.max(1);
+    let frames = (interleaved_out.len() / channels).min(state.out_l.len());
+    state.in_resampler.pull_block(frames);
     process_graph_block(
         frames,
-        &input_reader.buf_l[..frames],
-        &input_reader.buf_r[..frames],
-        &mut out_l[..frames],
-        &mut out_r[..frames],
-        graph,
-        cmd_rx,
-        telemetry_tx,
-        rack_meters_tx,
-        decimator,
+        &state.in_resampler.buf_l[..frames],
+        &state.in_resampler.buf_r[..frames],
+        &mut state.out_l[..frames],
+        &mut state.out_r[..frames],
+        &mut state.graph,
+        &mut state.cmd_rx,
+        &mut state.telemetry_tx,
+        &mut state.rack_meters_tx,
+        &mut state.decimator,
     );
 
-    for (frame_idx, chunk) in interleaved_out.chunks_exact_mut(channels).take(frames).enumerate() {
-        let l = out_l[frame_idx];
-        let r = out_r[frame_idx];
-        if !chunk.is_empty() {
-            chunk[0] = l;
-        }
-        if chunk.len() > 1 {
-            chunk[1] = r;
-        }
-        for extra in chunk.iter_mut().skip(2) {
-            *extra = 0.0;
+    let zero = from_f32(0.0);
+    for (frame_idx, chunk) in interleaved_out.chunks_exact_mut(channels).enumerate() {
+        if frame_idx < frames {
+            let l = from_f32(state.out_l[frame_idx]);
+            let r = from_f32(state.out_r[frame_idx]);
+            if !chunk.is_empty() {
+                chunk[0] = l;
+            }
+            if chunk.len() > 1 {
+                chunk[1] = r;
+            }
+            for extra in chunk.iter_mut().skip(2) {
+                *extra = zero;
+            }
+        } else {
+            chunk.fill(zero);
         }
     }
 }

@@ -2283,9 +2283,9 @@ fn apply_strip_mutations(app: &mut StageHostApp, muts: StripMutations, ctx: &egu
     }
     if muts.save_all_settings {
         if let Some(path) = file_dialog::pick_save_file(
-            "Save All StageHost Settings",
+            "Export Full StageHost Backup",
             "stagehost.stagehost-settings.json",
-            "StageHost All Settings (*.stagehost-settings.json)",
+            "StageHost Full Backup (*.stagehost-settings.json)",
             "*.stagehost-settings.json",
         ) {
             app.export_all_settings_file(&path);
@@ -2293,8 +2293,8 @@ fn apply_strip_mutations(app: &mut StageHostApp, muts: StripMutations, ctx: &egu
     }
     if muts.load_all_settings {
         if let Some(path) = file_dialog::pick_open_file(
-            "Load All StageHost Settings",
-            "StageHost All Settings (*.stagehost-settings.json)",
+            "Restore Full StageHost Backup",
+            "StageHost Full Backup (*.stagehost-settings.json)",
             "*.stagehost-settings.json;*.json",
         ) {
             app.import_all_settings_file(&path);
@@ -2360,6 +2360,7 @@ pub fn draw_right_fx_inspector(app: &mut StageHostApp, ui: &mut egui::Ui) {
     let mut move_rack_delta: Option<isize> = None;
     let mut dup_slot_idx: Option<usize> = None;
     let mut reorder_slot: Option<(usize, usize)> = None;
+    let mut move_swap_out: Option<(usize, usize)> = None;
     let mut open_editor_req: Option<(Uuid, Uuid, String)> = None;
     let mut bind_req: Option<KeybindTarget> = None;
     let mut slot_param_updates: Vec<(Uuid, Uuid, u32, f32)> = Vec::new();
@@ -2494,15 +2495,8 @@ pub fn draw_right_fx_inspector(app: &mut StageHostApp, ui: &mut egui::Ui) {
                 }
             }
 
-            if let Some((src_idx, dst_idx)) = reorder_slot {
-                if src_idx != dst_idx && dst_idx < rack.slots.len() {
-                    let item = rack.slots.remove(src_idx);
-                    rack.slots.insert(dst_idx, item);
-                    slot_order_dirty = true;
-                }
-            } else if let Some((a, b)) = move_swap {
-                rack.slots.swap(a, b);
-                slot_order_dirty = true;
+            if let Some((a, b)) = move_swap {
+                move_swap_out = Some((a, b));
             }
             if let Some(idx) = remove_slot_idx {
                 remove_slot_idx_out = Some(idx);
@@ -2543,8 +2537,11 @@ pub fn draw_right_fx_inspector(app: &mut StageHostApp, ui: &mut egui::Ui) {
             delta_db,
         );
     }
-    for (r_id, s_id, p_id, val) in slot_param_updates {
-        app.set_slot_parameter(r_id, s_id, p_id, val);
+    if !slot_param_updates.is_empty() {
+        for (r_id, s_id, p_id, val) in slot_param_updates {
+            app.set_slot_parameter(r_id, s_id, p_id, val);
+        }
+        app.mark_autosave_dirty();
     }
     for (dst_rack_id, dst_slot_id, new_db) in sc_gain_updates {
         if let Some(dst_rack) = app.session.racks.iter_mut().find(|r| r.id == dst_rack_id) {
@@ -2583,6 +2580,25 @@ pub fn draw_right_fx_inspector(app: &mut StageHostApp, ui: &mut egui::Ui) {
         if prev_add_slot_target.is_some() {
             ui.ctx()
                 .send_viewport_cmd_to(add_plugin_viewport_id(), egui::ViewportCommand::Focus);
+        }
+    }
+    if !remove_rack && remove_slot_idx_out.is_none() && dup_slot_idx.is_none() {
+        if let Some(pos) = app.session.racks.iter().position(|r| r.id == rack_id) {
+            let slot_len = app.session.racks[pos].slots.len();
+            if let Some((src_idx, dst_idx)) = reorder_slot {
+                if src_idx != dst_idx && src_idx < slot_len && dst_idx < slot_len {
+                    app.push_undo_checkpoint();
+                    let item = app.session.racks[pos].slots.remove(src_idx);
+                    app.session.racks[pos].slots.insert(dst_idx, item);
+                    slot_order_dirty = true;
+                }
+            } else if let Some((a, b)) = move_swap_out {
+                if a != b && a < slot_len && b < slot_len {
+                    app.push_undo_checkpoint();
+                    app.session.racks[pos].slots.swap(a, b);
+                    slot_order_dirty = true;
+                }
+            }
         }
     }
     if slot_order_dirty {

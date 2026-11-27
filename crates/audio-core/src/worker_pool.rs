@@ -188,7 +188,9 @@ fn execute_claimed_tasks(shared: &SharedPoolState) {
         if idx >= total {
             break;
         }
-        (job.func)(job.ctx, idx);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (job.func)(job.ctx, idx);
+        }));
     }
 }
 

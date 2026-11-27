@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::time::Instant;
 
@@ -9,7 +10,7 @@ use session_core::{
 };
 use uuid::Uuid;
 
-use crate::dsp::{db_to_linear, equal_power_pan, soft_limit, StereoScratchBuffer};
+use crate::dsp::{db_to_linear, equal_power_pan, sanitize_sample, soft_limit, StereoScratchBuffer};
 use crate::tuner::{StageTuner, TunerReading};
 use crate::worker_pool::RackWorkerPool;
 
@@ -374,6 +375,10 @@ pub struct AudioGraphProcessor {
     retired_slot_tx: Option<Producer<Box<LiveSlot>>>,
     retired_params_tx: Option<Producer<Box<LiveSessionParams>>>,
     retired_cfg_tx: Option<Producer<Box<SessionConfig>>>,
+    retired_racks_staging: VecDeque<Vec<LiveRack>>,
+    retired_slots_staging: VecDeque<Box<LiveSlot>>,
+    retired_params_staging: VecDeque<Box<LiveSessionParams>>,
+    retired_cfg_staging: VecDeque<Box<SessionConfig>>,
     xrun_count: u64,
     plugin_chain_latency_samples: u32,
     latency_scratch: Vec<u32>,
@@ -413,6 +418,10 @@ impl AudioGraphProcessor {
             retired_slot_tx: None,
             retired_params_tx: None,
             retired_cfg_tx: None,
+            retired_racks_staging: VecDeque::with_capacity(64),
+            retired_slots_staging: VecDeque::with_capacity(64),
+            retired_params_staging: VecDeque::with_capacity(64),
+            retired_cfg_staging: VecDeque::with_capacity(64),
             xrun_count: 0,
             plugin_chain_latency_samples: 0,
             latency_scratch: Vec::with_capacity(32),
@@ -436,6 +445,13 @@ impl AudioGraphProcessor {
 
     pub fn attach_tuner_tx(&mut self, tx: Producer<f32>) {
         self.tuner_tx = Some(tx);
+    }
+
+    /// Pre-creates the worker pool off the real-time audio thread so adding racks never spawns OS threads in callbacks.
+    pub fn prewarm_worker_pool(&mut self) {
+        if self.worker_pool.is_none() && RackWorkerPool::desired_worker_count() > 0 {
+            self.worker_pool = Some(RackWorkerPool::new());
+        }
     }
 
     pub fn ui_visible(&self) -> bool {
@@ -489,7 +505,23 @@ impl AudioGraphProcessor {
         }
     }
 
+    fn flush_retired_staging(&mut self) {
+        if !self.retired_racks_staging.is_empty() {
+            flush_staged_ring(&mut self.retired_tx, &mut self.retired_racks_staging);
+        }
+        if !self.retired_slots_staging.is_empty() {
+            flush_staged_ring(&mut self.retired_slot_tx, &mut self.retired_slots_staging);
+        }
+        if !self.retired_params_staging.is_empty() {
+            flush_staged_ring(&mut self.retired_params_tx, &mut self.retired_params_staging);
+        }
+        if !self.retired_cfg_staging.is_empty() {
+            flush_staged_ring(&mut self.retired_cfg_tx, &mut self.retired_cfg_staging);
+        }
+    }
+
     pub fn apply_command(&mut self, cmd: EngineCommand) {
+        self.flush_retired_staging();
         match cmd {
             EngineCommand::ReplaceRacks {
                 mut racks,
@@ -505,9 +537,11 @@ impl AudioGraphProcessor {
                 }
                 let old_racks = std::mem::replace(&mut self.racks, racks);
                 if !old_racks.is_empty() {
-                    if let Some(ref mut tx) = self.retired_tx {
-                        let _ = tx.push(old_racks);
-                    }
+                    retire_or_stage(
+                        &mut self.retired_tx,
+                        &mut self.retired_racks_staging,
+                        old_racks,
+                    );
                 }
                 self.master_gain_db = master_gain_db;
                 self.master_linear_gain = db_to_linear(master_gain_db);
@@ -526,9 +560,11 @@ impl AudioGraphProcessor {
             EngineCommand::RemoveRack { rack_id } => {
                 if let Some(pos) = self.racks.iter().position(|r| r.id == rack_id) {
                     let removed = self.racks.remove(pos);
-                    if let Some(ref mut tx) = self.retired_tx {
-                        let _ = tx.push(vec![removed]);
-                    }
+                    retire_or_stage(
+                        &mut self.retired_tx,
+                        &mut self.retired_racks_staging,
+                        vec![removed],
+                    );
                     self.refresh_topology_cache();
                 }
             }
@@ -555,17 +591,23 @@ impl AudioGraphProcessor {
                     let insert_at = index.unwrap_or(rack.slots.len()).min(rack.slots.len());
                     rack.slots.insert(insert_at, *slot);
                     self.refresh_topology_cache();
-                } else if let Some(ref mut tx) = self.retired_slot_tx {
-                    let _ = tx.push(slot);
+                } else {
+                    retire_or_stage(
+                        &mut self.retired_slot_tx,
+                        &mut self.retired_slots_staging,
+                        slot,
+                    );
                 }
             }
             EngineCommand::RemoveSlot { rack_id, slot_id } => {
                 if let Some(rack) = self.racks.iter_mut().find(|r| r.id == rack_id) {
                     if let Some(pos) = rack.slots.iter().position(|s| s.id == slot_id) {
                         let removed = rack.slots.remove(pos);
-                        if let Some(ref mut tx) = self.retired_slot_tx {
-                            let _ = tx.push(Box::new(removed));
-                        }
+                        retire_or_stage(
+                            &mut self.retired_slot_tx,
+                            &mut self.retired_slots_staging,
+                            Box::new(removed),
+                        );
                         self.refresh_topology_cache();
                     }
                 }
@@ -587,16 +629,20 @@ impl AudioGraphProcessor {
                 let params = LiveSessionParams::from_session(&config, true);
                 self.sync_live_params(&params);
                 self.refresh_topology_cache();
-                if let Some(ref mut tx) = self.retired_cfg_tx {
-                    let _ = tx.push(config);
-                }
+                retire_or_stage(
+                    &mut self.retired_cfg_tx,
+                    &mut self.retired_cfg_staging,
+                    config,
+                );
             }
             EngineCommand::SyncLiveParams { params } => {
                 self.sync_live_params(&params);
                 self.refresh_topology_cache();
-                if let Some(ref mut tx) = self.retired_params_tx {
-                    let _ = tx.push(params);
-                }
+                retire_or_stage(
+                    &mut self.retired_params_tx,
+                    &mut self.retired_params_staging,
+                    params,
+                );
             }
             EngineCommand::SetMasterGainDb(db) => {
                 self.master_gain_db = db;
@@ -634,7 +680,16 @@ impl AudioGraphProcessor {
                 self.test_tone_phase = 0.0;
                 self.in_scratch.clear(self.max_block_size);
                 self.raw_in_scratch.clear(self.max_block_size);
-                self.reconfigure(self.sample_rate, self.max_block_size);
+                for rack in &mut self.racks {
+                    rack.scratch_a.clear(self.max_block_size);
+                    rack.scratch_b.clear(self.max_block_size);
+                    rack.pre_fader_out.clear(self.max_block_size);
+                    rack.bus_in.clear(self.max_block_size);
+                    rack.sc_scratch.clear(self.max_block_size);
+                    for slot in &mut rack.slots {
+                        slot.instance.reset_dsp();
+                    }
+                }
             }
             EngineCommand::SetSlotParameter {
                 rack_id,
@@ -735,6 +790,7 @@ impl AudioGraphProcessor {
         out_r: &mut [f32],
     ) -> AudioTelemetry {
         let start = Instant::now();
+        self.flush_retired_staging();
         let frames = out_l.len().min(out_r.len()).min(self.max_block_size);
         out_l[..frames].fill(0.0);
         out_r[..frames].fill(0.0);
@@ -761,6 +817,7 @@ impl AudioGraphProcessor {
         };
 
         for rack in &mut self.racks {
+            rack.scratch_a.clear(frames);
             rack.bus_in.clear(frames);
             rack.pre_fader_out.clear(frames);
         }
@@ -870,8 +927,8 @@ impl AudioGraphProcessor {
         if self.input_enabled {
             let in_gain = self.input_linear_gain;
             for i in 0..frames {
-                let raw_l = in_l.get(i).copied().unwrap_or(0.0);
-                let raw_r = in_r.get(i).copied().unwrap_or(0.0);
+                let raw_l = sanitize_sample(in_l.get(i).copied().unwrap_or(0.0));
+                let raw_r = sanitize_sample(in_r.get(i).copied().unwrap_or(0.0));
                 self.raw_in_scratch.left[i] = raw_l * in_gain;
                 self.raw_in_scratch.right[i] = raw_r * in_gain;
                 let (l, r) = match self.input_mode {
@@ -1321,8 +1378,10 @@ unsafe fn process_single_rack_dsp(
         let gain_l = slot.linear_gain * slot.pan_l;
         let gain_r = slot.linear_gain * slot.pan_r;
         for i in 0..frames {
-            let mixed_l = rack.scratch_a.left[i] * dry + rack.scratch_b.left[i] * wet;
-            let mixed_r = rack.scratch_a.right[i] * dry + rack.scratch_b.right[i] * wet;
+            let wet_l = sanitize_sample(rack.scratch_b.left[i]);
+            let wet_r = sanitize_sample(rack.scratch_b.right[i]);
+            let mixed_l = rack.scratch_a.left[i] * dry + wet_l * wet;
+            let mixed_r = rack.scratch_a.right[i] * dry + wet_r * wet;
             rack.scratch_a.left[i] = mixed_l * gain_l;
             rack.scratch_a.right[i] = mixed_r * gain_r;
         }
@@ -1359,6 +1418,40 @@ fn mix_rack_to_master(rack: &LiveRack, out_l: &mut [f32], out_r: &mut [f32], fra
     for i in 0..frames {
         out_l[i] += rack.scratch_a.left[i];
         out_r[i] += rack.scratch_a.right[i];
+    }
+}
+
+#[inline]
+fn flush_staged_ring<T>(tx_opt: &mut Option<Producer<T>>, staging: &mut VecDeque<T>) {
+    let Some(ref mut tx) = tx_opt else {
+        return;
+    };
+    while let Some(front) = staging.pop_front() {
+        if let Err(rtrb::PushError::Full(returned)) = tx.push(front) {
+            staging.push_front(returned);
+            break;
+        }
+    }
+}
+
+fn retire_or_stage<T>(tx_opt: &mut Option<Producer<T>>, staging: &mut VecDeque<T>, item: T) {
+    let Some(ref mut tx) = tx_opt else {
+        drop(item);
+        return;
+    };
+    while let Some(front) = staging.pop_front() {
+        if let Err(rtrb::PushError::Full(returned)) = tx.push(front) {
+            staging.push_front(returned);
+            if staging.len() < 128 {
+                staging.push_back(item);
+            }
+            return;
+        }
+    }
+    if let Err(rtrb::PushError::Full(returned)) = tx.push(item) {
+        if staging.len() < 128 {
+            staging.push_back(returned);
+        }
     }
 }
 
@@ -2074,5 +2167,59 @@ mod tests {
         graph.process_block(&in_l, &in_r, &mut out_l, &mut out_r);
         assert!(out_l[0].is_finite());
         assert!(out_r[0].is_finite());
+    }
+
+    #[test]
+    fn retired_staging_flushes_overflow_after_consumer_drains_ring() {
+        let session = SessionConfig::default();
+        let rack_cfg = session.racks[0].clone();
+        // Capacity 1 forces staging when multiple ReplaceRacks run before UI pops.
+        let (retired_tx, mut retired_rx) = RingBuffer::<Vec<LiveRack>>::new(1);
+        let mut graph = AudioGraphProcessor::new(48_000.0, 128);
+        graph.attach_retired_tx(retired_tx);
+
+        for _ in 0..3 {
+            graph.apply_command(EngineCommand::ReplaceRacks {
+                racks: vec![build_test_rack(&rack_cfg)],
+                master_gain_db: 0.0,
+            });
+        }
+
+        // First replacement went to ring; second overflowed to staging.
+        assert_eq!(graph.retired_racks_staging.len(), 1);
+        assert!(retired_rx.pop().is_ok());
+
+        // Processing a block flushes staged retired racks back to the UI ring.
+        let in_l = vec![0.0f32; 64];
+        let in_r = vec![0.0f32; 64];
+        let mut out_l = vec![0.0f32; 64];
+        let mut out_r = vec![0.0f32; 64];
+        graph.process_block(&in_l, &in_r, &mut out_l, &mut out_r);
+
+        assert!(graph.retired_racks_staging.is_empty());
+        assert!(retired_rx.pop().is_ok());
+    }
+
+    #[test]
+    fn non_finite_input_produces_finite_outputs_and_meters() {
+        let session = SessionConfig::default();
+        let mut graph = AudioGraphProcessor::new(48_000.0, 64);
+        graph.apply_command(EngineCommand::ReplaceRacks {
+            racks: vec![build_test_rack(&session.racks[0])],
+            master_gain_db: 0.0,
+        });
+
+        let mut in_l = vec![0.1f32; 64];
+        let mut in_r = vec![0.1f32; 64];
+        in_l[5] = f32::NAN;
+        in_r[10] = f32::INFINITY;
+        let mut out_l = vec![0.0f32; 64];
+        let mut out_r = vec![0.0f32; 64];
+
+        let tel = graph.process_block(&in_l, &in_r, &mut out_l, &mut out_r);
+        assert!(out_l.iter().all(|s| s.is_finite()));
+        assert!(out_r.iter().all(|s| s.is_finite()));
+        assert!(tel.input_peak_l.is_finite() && tel.input_peak_r.is_finite());
+        assert!(tel.master_peak_l.is_finite() && tel.master_peak_r.is_finite());
     }
 }

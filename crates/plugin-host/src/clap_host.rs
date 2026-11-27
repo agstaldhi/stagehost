@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
@@ -27,18 +28,57 @@ use libloading::Library;
 
 use crate::{AudioPluginInstance, PluginDescriptor, PluginError, PluginFormat, PluginParamInfo, PluginUiHandle};
 
-struct ClapLibraryGuard {
+struct ClapDllEntry {
     _lib: Library,
     entry: *const clap_plugin_entry,
+    canonical_path: PathBuf,
 }
 
-impl Drop for ClapLibraryGuard {
+// SAFETY: `entry` points into `_lib`'s loaded read-only/static descriptor table for the lifetime of `_lib`.
+unsafe impl Send for ClapDllEntry {}
+unsafe impl Sync for ClapDllEntry {}
+
+impl Drop for ClapDllEntry {
     fn drop(&mut self) {
         if let Some(entry) = unsafe { self.entry.as_ref() } {
             if let Some(deinit) = entry.deinit {
                 unsafe { deinit() };
             }
         }
+        if let Ok(mut map) = clap_module_cache().lock() {
+            if let Some(weak) = map.get(&self.canonical_path) {
+                if weak.strong_count() == 0 {
+                    map.remove(&self.canonical_path);
+                }
+            }
+        }
+    }
+}
+
+fn clap_module_cache() -> &'static Mutex<HashMap<PathBuf, Weak<ClapDllEntry>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Weak<ClapDllEntry>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalized_clap_path(path: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    if let Some(s) = canonical.to_str() {
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    canonical
+}
+
+/// Refcounted handle to a loaded `.clap` module so `clap_entry::init`/`deinit` stay balanced across slots.
+struct ClapLibraryGuard {
+    inner: Arc<ClapDllEntry>,
+}
+
+impl ClapLibraryGuard {
+    fn entry(&self) -> *const clap_plugin_entry {
+        self.inner.entry
     }
 }
 
@@ -72,6 +112,7 @@ pub fn scan_clap_file(path: &Path) -> Result<Vec<PluginDescriptor>, PluginError>
 struct ClapShared {
     plugin: *const clap_plugin,
     _host: Box<clap_host>,
+    main_thread_requested: Arc<AtomicBool>,
     activated: AtomicBool,
     processing: AtomicBool,
     // Keep DLL guard last so library unloads only after `plugin->destroy()`.
@@ -198,16 +239,22 @@ impl Drop for ClapShared {
             if let Some(destroy) = (*self.plugin).destroy {
                 destroy(self.plugin);
             }
+            if !self._host.host_data.is_null() {
+                drop(Arc::from_raw(self._host.host_data.cast::<AtomicBool>()));
+            }
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct ClapAudioPortsLayout {
     input_port_count: usize,
     main_input_port: Option<u32>,
     sidechain_input_port: Option<u32>,
     sidechain_channels: u32,
+    main_output_port: Option<u32>,
+    main_output_channels: u32,
+    output_port_channels: Vec<u32>,
 }
 
 /// Live CLAP plugin audio-thread instance backed by `clap_plugin`.
@@ -225,7 +272,10 @@ pub struct ClapPluginInstance {
     silent_scratch: Vec<f32>,
     out_scratch_l: Vec<f32>,
     out_scratch_r: Vec<f32>,
+    silent_out_scratch_l: Vec<f32>,
+    silent_out_scratch_r: Vec<f32>,
     in_bufs: Vec<clap_audio_buffer>,
+    out_bufs: Vec<clap_audio_buffer>,
     event_queue: Vec<clap_event_param_value>,
     pending_params: Vec<(u32, f64)>,
 }
@@ -247,7 +297,8 @@ impl ClapPluginInstance {
             plugin_id: plugin_id.to_string(),
         })?;
 
-        let host = Box::new(build_clap_host());
+        let main_thread_requested = Arc::new(AtomicBool::new(false));
+        let host = Box::new(build_clap_host(Arc::clone(&main_thread_requested)));
         let create_fn = factory.create_plugin.ok_or_else(|| PluginError::InitFailed {
             context: "clap_plugin_factory::create_plugin",
             detail: "missing create_plugin function pointer".to_string(),
@@ -255,6 +306,11 @@ impl ClapPluginInstance {
 
         let plugin = unsafe { create_fn(factory, &*host, c_id.as_ptr()) };
         if plugin.is_null() {
+            unsafe {
+                if !host.host_data.is_null() {
+                    drop(Arc::from_raw(host.host_data.cast::<AtomicBool>()));
+                }
+            }
             return Err(PluginError::PluginNotFound {
                 path: path.to_path_buf(),
                 plugin_id: plugin_id.to_string(),
@@ -270,6 +326,11 @@ impl ClapPluginInstance {
         if !init_ok {
             if let Some(destroy) = unsafe { (*plugin).destroy } {
                 unsafe { destroy(plugin) };
+            }
+            unsafe {
+                if !host.host_data.is_null() {
+                    drop(Arc::from_raw(host.host_data.cast::<AtomicBool>()));
+                }
             }
             return Err(PluginError::InitFailed {
                 context: "clap_plugin::init",
@@ -301,10 +362,23 @@ impl ClapPluginInstance {
         let shared = Arc::new(ClapShared {
             plugin,
             _host: host,
+            main_thread_requested,
             activated: AtomicBool::new(false),
             processing: AtomicBool::new(false),
             _guard: guard,
         });
+        let input_port_count = ports_layout.input_port_count;
+        let out_bufs: Vec<clap_audio_buffer> = ports_layout
+            .output_port_channels
+            .iter()
+            .map(|&ch| clap_audio_buffer {
+                data32: ptr::null_mut(),
+                data64: ptr::null_mut(),
+                channel_count: ch.clamp(1, 2),
+                latency: 0,
+                constant_mask: 0,
+            })
+            .collect();
         let audio = Self {
             descriptor,
             shared: Arc::clone(&shared),
@@ -319,6 +393,8 @@ impl ClapPluginInstance {
             silent_scratch: vec![0.0; 1024],
             out_scratch_l: vec![0.0; 1024],
             out_scratch_r: vec![0.0; 1024],
+            silent_out_scratch_l: vec![0.0; 1024],
+            silent_out_scratch_r: vec![0.0; 1024],
             in_bufs: vec![
                 clap_audio_buffer {
                     data32: ptr::null_mut(),
@@ -327,8 +403,9 @@ impl ClapPluginInstance {
                     latency: 0,
                     constant_mask: 0,
                 };
-                ports_layout.input_port_count
+                input_port_count
             ],
+            out_bufs,
             event_queue: Vec::with_capacity(256),
             pending_params: Vec::with_capacity(64),
         };
@@ -362,6 +439,8 @@ impl AudioPluginInstance for ClapPluginInstance {
         self.silent_scratch.resize(self.max_block_size, 0.0);
         self.out_scratch_l.resize(self.max_block_size, 0.0);
         self.out_scratch_r.resize(self.max_block_size, 0.0);
+        self.silent_out_scratch_l.resize(self.max_block_size, 0.0);
+        self.silent_out_scratch_r.resize(self.max_block_size, 0.0);
 
         self.shared.stop_and_deactivate();
         let plugin = self.shared.plugin;
@@ -482,6 +561,10 @@ impl AudioPluginInstance for ClapPluginInstance {
         let mut sc_ptrs = [self.sc_scratch_l.as_mut_ptr(), self.sc_scratch_r.as_mut_ptr()];
         let mut silent_ptrs = [self.silent_scratch.as_mut_ptr(), self.silent_scratch.as_mut_ptr()];
         let mut out_ptrs = [self.out_scratch_l.as_mut_ptr(), self.out_scratch_r.as_mut_ptr()];
+        let mut silent_out_ptrs = [
+            self.silent_out_scratch_l.as_mut_ptr(),
+            self.silent_out_scratch_r.as_mut_ptr(),
+        ];
 
         for (idx, buf) in self.in_bufs.iter_mut().enumerate() {
             let port_idx = idx as u32;
@@ -512,13 +595,34 @@ impl AudioPluginInstance for ClapPluginInstance {
                 };
             }
         }
-        let mut out_buf = clap_audio_buffer {
-            data32: out_ptrs.as_mut_ptr(),
-            data64: ptr::null_mut(),
-            channel_count: 2,
-            latency: 0,
-            constant_mask: 0,
-        };
+        for (idx, buf) in self.out_bufs.iter_mut().enumerate() {
+            let port_idx = idx as u32;
+            if Some(port_idx) == self.ports_layout.main_output_port {
+                let ch = self.ports_layout.main_output_channels.clamp(1, 2);
+                *buf = clap_audio_buffer {
+                    data32: out_ptrs.as_mut_ptr(),
+                    data64: ptr::null_mut(),
+                    channel_count: ch,
+                    latency: 0,
+                    constant_mask: 0,
+                };
+            } else {
+                let aux_ch = self
+                    .ports_layout
+                    .output_port_channels
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(2)
+                    .clamp(1, 2);
+                *buf = clap_audio_buffer {
+                    data32: silent_out_ptrs.as_mut_ptr(),
+                    data64: ptr::null_mut(),
+                    channel_count: aux_ch,
+                    latency: 0,
+                    constant_mask: 0,
+                };
+            }
+        }
 
         let process_ctx = clap_process {
             steady_time: self.steady_time,
@@ -529,9 +633,13 @@ impl AudioPluginInstance for ClapPluginInstance {
             } else {
                 self.in_bufs.as_ptr()
             },
-            audio_outputs: &mut out_buf,
+            audio_outputs: if self.out_bufs.is_empty() {
+                ptr::null_mut()
+            } else {
+                self.out_bufs.as_mut_ptr()
+            },
             audio_inputs_count: self.in_bufs.len() as u32,
-            audio_outputs_count: 1,
+            audio_outputs_count: self.out_bufs.len() as u32,
             in_events: &in_events,
             out_events: &out_events,
         };
@@ -540,8 +648,18 @@ impl AudioPluginInstance for ClapPluginInstance {
         if let Some(proc_fn) = unsafe { (*plugin).process } {
             let status = unsafe { proc_fn(plugin, &process_ctx) };
             if status != CLAP_PROCESS_ERROR {
-                outputs[0][..frames].copy_from_slice(&self.out_scratch_l[..frames]);
-                outputs[1][..frames].copy_from_slice(&self.out_scratch_r[..frames]);
+                if self.ports_layout.main_output_port.is_none()
+                    || self.ports_layout.main_output_channels == 0
+                {
+                    outputs[0][..frames].fill(0.0);
+                    outputs[1][..frames].fill(0.0);
+                } else if self.ports_layout.main_output_channels == 1 {
+                    outputs[0][..frames].copy_from_slice(&self.out_scratch_l[..frames]);
+                    outputs[1][..frames].copy_from_slice(&self.out_scratch_l[..frames]);
+                } else {
+                    outputs[0][..frames].copy_from_slice(&self.out_scratch_l[..frames]);
+                    outputs[1][..frames].copy_from_slice(&self.out_scratch_r[..frames]);
+                }
             }
         }
         self.steady_time += frames as i64;
@@ -568,6 +686,30 @@ impl AudioPluginInstance for ClapPluginInstance {
             return 0;
         };
         unsafe { ext.get.map_or(0, |get_fn| get_fn(self.shared.plugin)) }
+    }
+
+    fn reset_dsp(&mut self) {
+        if !self.shared.activated.load(Ordering::Acquire) {
+            return;
+        }
+        let plugin = self.shared.plugin;
+        unsafe {
+            if let Some(reset_fn) = (*plugin).reset {
+                reset_fn(plugin);
+                return;
+            }
+            if self.shared.processing.load(Ordering::Acquire) {
+                if let Some(stop) = (*plugin).stop_processing {
+                    stop(plugin);
+                }
+            }
+            let proc_ok = if let Some(start) = (*plugin).start_processing {
+                start(plugin)
+            } else {
+                true
+            };
+            self.shared.processing.store(proc_ok, Ordering::Release);
+        }
     }
 }
 
@@ -646,6 +788,17 @@ impl PluginUiHandle for ClapUiHandle {
         self.gui_created = false;
     }
 
+    fn idle(&mut self) {
+        if self.shared.main_thread_requested.swap(false, Ordering::AcqRel) {
+            let plugin = self.shared.plugin;
+            unsafe {
+                if let Some(on_main) = (*plugin).on_main_thread {
+                    on_main(plugin);
+                }
+            }
+        }
+    }
+
     fn preferred_size(&self) -> Option<(u32, u32)> {
         if !self.gui_created {
             return None;
@@ -683,7 +836,15 @@ impl PluginUiHandle for ClapUiHandle {
 }
 
 fn load_clap_entry(path: &Path) -> Result<ClapLibraryGuard, PluginError> {
-    let lib = unsafe { Library::new(path) }.map_err(|e| PluginError::BinaryLoad {
+    let canonical = normalized_clap_path(path);
+    let mut cache = clap_module_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = cache.get(&canonical).and_then(Weak::upgrade) {
+        return Ok(ClapLibraryGuard { inner: existing });
+    }
+
+    let lib = unsafe { Library::new(&canonical) }.map_err(|e| PluginError::BinaryLoad {
         path: path.to_path_buf(),
         detail: e.to_string(),
     })?;
@@ -702,7 +863,7 @@ fn load_clap_entry(path: &Path) -> Result<ClapLibraryGuard, PluginError> {
         });
     }
 
-    let path_str = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| {
+    let path_str = CString::new(canonical.to_string_lossy().as_bytes()).map_err(|_| {
         PluginError::BinaryLoad {
             path: path.to_path_buf(),
             detail: "invalid NUL byte in path".to_string(),
@@ -722,14 +883,20 @@ fn load_clap_entry(path: &Path) -> Result<ClapLibraryGuard, PluginError> {
         });
     }
 
-    Ok(ClapLibraryGuard { _lib: lib, entry })
+    let created = Arc::new(ClapDllEntry {
+        _lib: lib,
+        entry,
+        canonical_path: canonical.clone(),
+    });
+    cache.insert(canonical, Arc::downgrade(&created));
+    Ok(ClapLibraryGuard { inner: created })
 }
 
 fn get_plugin_factory<'a>(
     guard: &'a ClapLibraryGuard,
     path: &Path,
 ) -> Result<&'a clap_plugin_factory, PluginError> {
-    let get_factory = unsafe { (*guard.entry).get_factory }.ok_or_else(|| PluginError::BinaryLoad {
+    let get_factory = unsafe { (*guard.entry()).get_factory }.ok_or_else(|| PluginError::BinaryLoad {
         path: path.to_path_buf(),
         detail: "missing get_factory function".to_string(),
     })?;
@@ -751,6 +918,9 @@ fn query_audio_ports(
         main_input_port: if fallback_ports > 0 { Some(0) } else { None },
         sidechain_input_port: None,
         sidechain_channels: 0,
+        main_output_port: Some(0),
+        main_output_channels: 2,
+        output_port_channels: vec![2],
     };
 
     let Some(get_ext) = (unsafe { (*plugin).get_extension }) else {
@@ -795,21 +965,36 @@ fn query_audio_ports(
 
     let out_count = unsafe { count_fn(plugin, false) };
     let mut out_channels = 0usize;
+    let mut main_out_port = None;
+    let mut main_out_channels = 0u32;
+    let mut output_port_channels = Vec::with_capacity(out_count as usize);
     for idx in 0..out_count {
         let mut info: clap_audio_port_info = unsafe { std::mem::zeroed() };
-        if unsafe { get_fn(plugin, idx, false, &mut info) } {
+        let ch = if unsafe { get_fn(plugin, idx, false, &mut info) } {
             out_channels += info.channel_count as usize;
-        }
+            let is_main = (info.flags & CLAP_AUDIO_PORT_IS_MAIN) != 0;
+            if (is_main && main_out_port.is_none()) || (main_out_port.is_none() && info.channel_count >= 1) {
+                main_out_port = Some(idx);
+                main_out_channels = info.channel_count.clamp(1, 2);
+            }
+            info.channel_count.clamp(1, 2)
+        } else {
+            2
+        };
+        output_port_channels.push(ch);
     }
 
     descriptor.audio_inputs = in_channels;
-    descriptor.audio_outputs = out_channels.max(2);
+    descriptor.audio_outputs = out_channels;
     descriptor.has_sidechain = sc_port.is_some();
 
     layout.input_port_count = in_count as usize;
     layout.main_input_port = main_port;
     layout.sidechain_input_port = sc_port;
     layout.sidechain_channels = sc_channels;
+    layout.main_output_port = main_out_port;
+    layout.main_output_channels = main_out_channels;
+    layout.output_port_channels = output_port_channels;
     layout
 }
 
@@ -844,10 +1029,10 @@ fn descriptor_from_clap(desc: &clap_plugin_descriptor, path: &Path) -> PluginDes
     }
 }
 
-fn build_clap_host() -> clap_host {
+fn build_clap_host(main_thread_requested: Arc<AtomicBool>) -> clap_host {
     clap_host {
         clap_version: CLAP_VERSION,
-        host_data: ptr::null_mut(),
+        host_data: Arc::into_raw(main_thread_requested).cast_mut().cast::<c_void>(),
         name: c"StageHost".as_ptr(),
         vendor: c"StageHost Project".as_ptr(),
         url: c"https://localhost".as_ptr(),
@@ -855,7 +1040,7 @@ fn build_clap_host() -> clap_host {
         get_extension: Some(host_get_extension),
         request_restart: Some(host_noop),
         request_process: Some(host_noop),
-        request_callback: Some(host_noop),
+        request_callback: Some(host_request_callback),
     }
 }
 
@@ -867,6 +1052,17 @@ unsafe extern "C" fn host_get_extension(
 }
 
 unsafe extern "C" fn host_noop(_host: *const clap_host) {}
+
+unsafe extern "C" fn host_request_callback(host: *const clap_host) {
+    if host.is_null() {
+        return;
+    }
+    let data = unsafe { (*host).host_data };
+    if !data.is_null() {
+        let flag = unsafe { &*(data as *const AtomicBool) };
+        flag.store(true, Ordering::Release);
+    }
+}
 
 unsafe extern "C" fn input_events_size(list: *const clap_input_events) -> u32 {
     let vec_ref = unsafe { &*((*list).ctx as *const Vec<clap_event_param_value>) };
