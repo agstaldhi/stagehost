@@ -133,6 +133,17 @@ pub(crate) fn vk_to_key_name(vk: u32) -> Option<&'static str> {
     }
 }
 
+#[cfg(any(windows, test))]
+const LLKHF_LOWER_IL_INJECTED_MASK: u32 = 0x0000_0002;
+#[cfg(any(windows, test))]
+const LLKHF_INJECTED_MASK: u32 = 0x0000_0010;
+
+/// Filters out synthetic/injected keystrokes and `Win+...` OS shortcuts from triggering global hotkeys.
+#[cfg(any(windows, test))]
+pub(crate) fn should_ignore_ll_key_event(flags: u32, win_down: bool) -> bool {
+    win_down || (flags & (LLKHF_LOWER_IL_INJECTED_MASK | LLKHF_INJECTED_MASK)) != 0
+}
+
 #[cfg(windows)]
 mod win32_imp {
     use std::cell::RefCell;
@@ -146,7 +157,7 @@ mod win32_imp {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
@@ -154,7 +165,7 @@ mod win32_imp {
         WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
-    use super::{vk_to_key_name, UiWakeSignal};
+    use super::{should_ignore_ll_key_event, vk_to_key_name, UiWakeSignal};
 
     const HOOK_QUEUE_CAPACITY: usize = 64;
 
@@ -328,6 +339,12 @@ mod win32_imp {
 
             match msg {
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
+                    let win_down = unsafe {
+                        is_vk_down(u32::from(VK_LWIN.0)) || is_vk_down(u32::from(VK_RWIN.0))
+                    };
+                    if should_ignore_ll_key_event(kb.flags.0, win_down) {
+                        return unsafe { CallNextHookEx(None, n_code, w_param, l_param) };
+                    }
                     if let Some(key_name) = vk_to_key_name(vk) {
                         let (ctrl, alt, shift) = unsafe {
                             (
@@ -401,5 +418,15 @@ mod tests {
 
         tracker.record_release(0x70);
         assert!(tracker.record_press(0x70, t0 + Duration::from_millis(120)));
+    }
+
+    #[test]
+    fn ignores_win_modifier_and_injected_low_level_events() {
+        use super::{should_ignore_ll_key_event, LLKHF_INJECTED_MASK, LLKHF_LOWER_IL_INJECTED_MASK};
+
+        assert!(!should_ignore_ll_key_event(0, false));
+        assert!(should_ignore_ll_key_event(0, true));
+        assert!(should_ignore_ll_key_event(LLKHF_INJECTED_MASK, false));
+        assert!(should_ignore_ll_key_event(LLKHF_LOWER_IL_INJECTED_MASK, false));
     }
 }

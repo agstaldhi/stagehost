@@ -59,6 +59,10 @@ struct StripMutations {
     batch_color_selected: Option<Option<[u8; 3]>>,
     batch_mute_selected: Option<bool>,
     batch_enable_selected: Option<bool>,
+    toggle_rack_enabled: Option<Uuid>,
+    toggle_rack_receive_input: Option<Uuid>,
+    toggle_rack_muted: Option<Uuid>,
+    toggle_rack_solo: Option<Uuid>,
     toggle_send: Option<(Uuid, Uuid)>,
     remove_send: Option<(Uuid, Uuid)>,
     add_send: Option<(Uuid, Uuid)>,
@@ -246,32 +250,36 @@ pub fn draw_center_mixer_strips(app: &mut StageHostApp, ui: &mut egui::Ui) {
                         let mut edited_send_level: Option<(f32, bool)> = None;
                         let mut edited_sc_gain: Option<(Uuid, f32)> = None;
 
-                        let res = draw_single_rack_strip(
-                            &mut app.session.racks[r_idx],
-                            r_idx,
-                            rack_count,
-                            is_selected,
-                            is_multi_selected,
-                            &selected_ids_snapshot,
-                            &all_rack_names,
-                            selected_id,
-                            send_from_selected.as_ref(),
-                            sc_from_selected.as_ref(),
-                            &rack_sc_slots[r_idx],
-                            &mut edited_send_level,
-                            &mut edited_sc_gain,
-                            meters,
-                            rack_latency,
-                            sr,
-                            audio_running,
-                            strip_h,
-                            meter_zone_h,
-                            fader_h,
-                            &mut app.cable_drag_source,
-                            &mut app.rack_drag_source,
-                            &mut muts,
-                            ui,
-                        );
+                        let res = ui
+                            .push_id(rack_id, |ui| {
+                                draw_single_rack_strip(
+                                    &mut app.session.racks[r_idx],
+                                    r_idx,
+                                    rack_count,
+                                    is_selected,
+                                    is_multi_selected,
+                                    &selected_ids_snapshot,
+                                    &all_rack_names,
+                                    selected_id,
+                                    send_from_selected.as_ref(),
+                                    sc_from_selected.as_ref(),
+                                    &rack_sc_slots[r_idx],
+                                    &mut edited_send_level,
+                                    &mut edited_sc_gain,
+                                    meters,
+                                    rack_latency,
+                                    sr,
+                                    audio_running,
+                                    strip_h,
+                                    meter_zone_h,
+                                    fader_h,
+                                    &mut app.cable_drag_source,
+                                    &mut app.rack_drag_source,
+                                    &mut muts,
+                                    ui,
+                                )
+                            })
+                            .inner;
 
                         if app.renaming_rack_id == Some(rack_id) {
                             rename_anchor = Some(res.strip_rect.left_top());
@@ -467,13 +475,14 @@ fn draw_mixer_toolbar(app: &mut StageHostApp, ui: &mut egui::Ui) {
             } else {
                 app.new_rack_name.trim().to_string()
             };
-            let rack = RackConfig::new(name);
+            let rack = RackConfig::new(name.clone());
             let new_id = rack.id;
             app.add_rack_incremental(rack);
             app.selected_rack_id = Some(new_id);
             app.selected_rack_ids = vec![new_id];
             app.new_rack_name.clear();
             app.mark_autosave_dirty();
+            app.set_status(format!("Added rack '{name}'"), false);
         }
         if (!app.expanded_param_slots.is_empty() || !app.expanded_sidechain_slots.is_empty())
             && ui.button("Collapse Drawers").clicked()
@@ -641,6 +650,14 @@ fn draw_input_mixer_strip(
                     app.input_enabled = !app.input_enabled;
                     app.sync_input_config_to_engine();
                     app.save_preferences();
+                    app.set_status(
+                        if app.input_enabled {
+                            "Live Input ON"
+                        } else {
+                            "Live Input MUTED"
+                        },
+                        false,
+                    );
                 }
 
                 // 4. Input mode button (identical height ROW_CTRL_H)
@@ -1108,8 +1125,7 @@ fn draw_single_rack_strip(
                     },
                 );
                 if led_resp.clicked() {
-                    rack.enabled = !rack.enabled;
-                    muts.param_dirty = true;
+                    muts.toggle_rack_enabled = Some(rack_id);
                     if !is_multi_selected && !ctrl_held {
                         muts.select_rack = Some(rack_id);
                     }
@@ -1120,41 +1136,44 @@ fn draw_single_rack_strip(
                 ui.allocate_ui(Vec2::new(48.0, ROW_CTRL_H), |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 1.5;
+                        let mut next_receive_input = rack.receive_input;
                         if draw_micro_toggle(
                             ui,
-                            &mut rack.receive_input,
+                            &mut next_receive_input,
                             "I",
                             ACCENT_AMBER,
                             TEXT_ON_ACCENT,
                             "Receive Live Audio Input (off = Aux Bus only)",
                         ) {
-                            muts.param_dirty = true;
+                            muts.toggle_rack_receive_input = Some(rack_id);
                             if !is_multi_selected && !ctrl_held {
                                 muts.select_rack = Some(rack_id);
                             }
                         }
+                        let mut next_muted = rack.muted;
                         if draw_micro_toggle(
                             ui,
-                            &mut rack.muted,
+                            &mut next_muted,
                             "M",
                             AUDIO_RED_ACTIVE,
                             TEXT_PRIMARY,
                             "Mute Rack",
                         ) {
-                            muts.param_dirty = true;
+                            muts.toggle_rack_muted = Some(rack_id);
                             if !is_multi_selected && !ctrl_held {
                                 muts.select_rack = Some(rack_id);
                             }
                         }
+                        let mut next_solo = rack.solo;
                         if draw_micro_toggle(
                             ui,
-                            &mut rack.solo,
+                            &mut next_solo,
                             "S",
                             ACCENT_AMBER,
                             TEXT_ON_ACCENT,
                             "Solo Rack",
                         ) {
-                            muts.param_dirty = true;
+                            muts.toggle_rack_solo = Some(rack_id);
                             if !is_multi_selected && !ctrl_held {
                                 muts.select_rack = Some(rack_id);
                             }
@@ -1759,17 +1778,19 @@ fn draw_rack_context_menu(
         });
     });
     ui.separator();
+    let mut recv_in = rack.receive_input;
     if ui
-        .checkbox(&mut rack.receive_input, "Receive Live Input (In)")
+        .checkbox(&mut recv_in, "Receive Live Input (In)")
         .changed()
     {
-        muts.param_dirty = true;
+        muts.toggle_rack_receive_input = Some(rack.id);
     }
+    let mut to_master = rack.route_to_master;
     if ui
-        .checkbox(&mut rack.route_to_master, "Route to Master (M)")
+        .checkbox(&mut to_master, "Route to Master (M)")
         .changed()
     {
-        muts.param_dirty = true;
+        muts.toggle_master_route = Some(rack.id);
     }
     ui.separator();
     if ui
@@ -1982,6 +2003,23 @@ fn draw_active_routing_cables(
     }
 }
 
+fn toggle_rack_flag(
+    app: &mut StageHostApp,
+    rack_id: Uuid,
+    param_dirty: &mut bool,
+    field: impl FnOnce(&mut RackConfig) -> &mut bool,
+) -> Option<(String, bool)> {
+    if let Some(idx) = app.session.racks.iter().position(|r| r.id == rack_id) {
+        app.push_undo_checkpoint();
+        let flag = field(&mut app.session.racks[idx]);
+        *flag = !*flag;
+        let new_val = *flag;
+        *param_dirty = true;
+        return Some((app.session.racks[idx].name.clone(), new_val));
+    }
+    None
+}
+
 fn apply_strip_mutations(app: &mut StageHostApp, muts: StripMutations, ctx: &egui::Context) {
     if muts.deselect_all {
         app.selected_rack_id = None;
@@ -2141,40 +2179,65 @@ fn apply_strip_mutations(app: &mut StageHostApp, muts: StripMutations, ctx: &egu
     }
     if let Some(muted) = muts.batch_mute_selected {
         app.push_undo_checkpoint();
+        let mut count = 0usize;
         for rack in &mut app.session.racks {
             if app.selected_rack_ids.contains(&rack.id) {
                 rack.muted = muted;
+                count += 1;
             }
         }
         param_dirty = true;
+        if count > 0 {
+            app.set_status(
+                format!("{count} racks {}", if muted { "Muted" } else { "Unmuted" }),
+                false,
+            );
+        }
     }
     if let Some(enabled) = muts.batch_enable_selected {
         app.push_undo_checkpoint();
+        let mut count = 0usize;
         for rack in &mut app.session.racks {
             if app.selected_rack_ids.contains(&rack.id) {
                 rack.enabled = enabled;
+                count += 1;
             }
         }
         param_dirty = true;
+        if count > 0 {
+            app.set_status(
+                format!("{count} racks {}", if enabled { "Enabled" } else { "Disabled" }),
+                false,
+            );
+        }
     }
 
     if let Some(receive_input) = muts.add_rack {
         app.push_undo_checkpoint();
         let next_idx = app.session.racks.len() + 1;
-        let mut rack = RackConfig::new(if receive_input {
+        let name = if receive_input {
             format!("Insert {next_idx}")
         } else {
             format!("Bus {next_idx}")
-        });
+        };
+        let mut rack = RackConfig::new(name.clone());
         rack.receive_input = receive_input;
         let new_id = rack.id;
         app.add_rack_incremental(rack);
         app.selected_rack_id = Some(new_id);
         app.mark_autosave_dirty();
+        app.set_status(format!("Added rack '{name}'"), false);
     }
 
     if let Some((src_id, dst_id)) = muts.add_send {
         app.push_undo_checkpoint();
+        let dst_name = app
+            .session
+            .racks
+            .iter()
+            .find(|r| r.id == dst_id)
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| "Target".to_string());
         if let Some(src) = app.session.racks.iter_mut().find(|r| r.id == src_id) {
             if let Some(existing) = src.sends.iter_mut().find(|s| s.target_rack_id == dst_id) {
                 existing.enabled = true;
@@ -2185,15 +2248,71 @@ fn apply_strip_mutations(app: &mut StageHostApp, muts: StripMutations, ctx: &egu
                     enabled: true,
                 });
             }
+            let src_name = src.name.clone();
             param_dirty = true;
+            app.set_status(format!("Routed '{src_name}' -> '{dst_name}'"), false);
         }
     }
     if let Some((src_id, dst_id)) = muts.toggle_send {
-        if let Some(src) = app.session.racks.iter_mut().find(|r| r.id == src_id) {
-            if let Some(send) = src.sends.iter_mut().find(|s| s.target_rack_id == dst_id) {
-                send.enabled = !send.enabled;
-                param_dirty = true;
+        let has_send = app.session.racks.iter().any(|r| {
+            r.id == src_id && r.sends.iter().any(|s| s.target_rack_id == dst_id)
+        });
+        if has_send {
+            app.push_undo_checkpoint();
+            let dst_name = app
+                .session
+                .racks
+                .iter()
+                .find(|r| r.id == dst_id)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| "Target".to_string());
+            if let Some(src) = app.session.racks.iter_mut().find(|r| r.id == src_id) {
+                let src_name = src.name.clone();
+                if let Some(send) = src.sends.iter_mut().find(|s| s.target_rack_id == dst_id) {
+                    send.enabled = !send.enabled;
+                    let enabled = send.enabled;
+                    param_dirty = true;
+                    app.set_status(
+                        format!(
+                            "Send '{src_name}' -> '{dst_name}' {}",
+                            if enabled { "ON" } else { "Muted" }
+                        ),
+                        false,
+                    );
+                }
             }
+        }
+    }
+    if let Some(tid) = muts.toggle_rack_enabled {
+        if let Some((name, on)) = toggle_rack_flag(app, tid, &mut param_dirty, |r| &mut r.enabled) {
+            app.set_status(format!("Rack '{name}' {}", if on { "Enabled" } else { "Disabled" }), false);
+        }
+    }
+    if let Some(tid) = muts.toggle_rack_receive_input {
+        if let Some((name, on)) =
+            toggle_rack_flag(app, tid, &mut param_dirty, |r| &mut r.receive_input)
+        {
+            app.set_status(
+                format!("Rack '{name}' Input: {}", if on { "LIVE" } else { "BUS ONLY" }),
+                false,
+            );
+        }
+    }
+    if let Some(tid) = muts.toggle_rack_muted {
+        if let Some((name, muted)) = toggle_rack_flag(app, tid, &mut param_dirty, |r| &mut r.muted)
+        {
+            app.set_status(
+                format!("Rack '{name}' {}", if muted { "Muted" } else { "Unmuted" }),
+                false,
+            );
+        }
+    }
+    if let Some(tid) = muts.toggle_rack_solo {
+        if let Some((name, solo)) = toggle_rack_flag(app, tid, &mut param_dirty, |r| &mut r.solo) {
+            app.set_status(
+                format!("Rack '{name}' {}", if solo { "Solo ON" } else { "Solo OFF" }),
+                false,
+            );
         }
     }
     if let Some((src_id, dst_id)) = muts.remove_send {
@@ -2204,10 +2323,13 @@ fn apply_strip_mutations(app: &mut StageHostApp, muts: StripMutations, ctx: &egu
         }
     }
     if let Some(sid) = muts.toggle_master_route {
-        app.push_undo_checkpoint();
-        if let Some(rack) = app.session.racks.iter_mut().find(|r| r.id == sid) {
-            rack.route_to_master = !rack.route_to_master;
-            param_dirty = true;
+        if let Some((name, on)) =
+            toggle_rack_flag(app, sid, &mut param_dirty, |r| &mut r.route_to_master)
+        {
+            app.set_status(
+                format!("Rack '{name}' -> Master {}", if on { "ON" } else { "OFF" }),
+                false,
+            );
         }
     }
     if let Some((src_id, dst_id, slot_opt, pre_fader)) = muts.set_sidechain_link {
@@ -2366,6 +2488,9 @@ pub fn draw_right_fx_inspector(app: &mut StageHostApp, ui: &mut egui::Ui) {
     let mut slot_param_updates: Vec<(Uuid, Uuid, u32, f32)> = Vec::new();
     let mut sc_gain_updates: Vec<(Uuid, Uuid, f32)> = Vec::new();
     let mut inspector_gain_delta: Option<(Uuid, Option<Uuid>, f32)> = None;
+    let mut toggle_receive_input = false;
+    let mut toggle_route_to_master = false;
+    let mut slot_toggle: Option<(usize, SlotToggleAction)> = None;
     let prev_add_slot_target = app.add_slot_target_rack_id;
 
     // Collect outgoing sidechains from this rack BEFORE borrowing racks[r_idx] mutably
@@ -2380,6 +2505,8 @@ pub fn draw_right_fx_inspector(app: &mut StageHostApp, ui: &mut egui::Ui) {
         r_idx,
         rack_count,
         &mut param_dirty,
+        &mut toggle_receive_input,
+        &mut toggle_route_to_master,
         &mut remove_rack,
         &mut duplicate_rack,
         &mut move_rack_delta,
@@ -2428,6 +2555,9 @@ pub fn draw_right_fx_inspector(app: &mut StageHostApp, ui: &mut egui::Ui) {
                     ui,
                 );
                 param_dirty |= slot_act.param_dirty;
+                if let Some(toggle) = slot_act.slot_toggle {
+                    slot_toggle = Some((s_idx, toggle));
+                }
                 if slot_act.move_up && s_idx > 0 {
                     move_swap = Some((s_idx, s_idx - 1));
                 }
@@ -2527,6 +2657,82 @@ pub fn draw_right_fx_inspector(app: &mut StageHostApp, ui: &mut egui::Ui) {
     );
 
     // Apply deferred actions
+    if toggle_receive_input {
+        if let Some((name, on)) =
+            toggle_rack_flag(app, rack_id, &mut param_dirty, |r| &mut r.receive_input)
+        {
+            app.set_status(
+                format!("Rack '{name}' Input: {}", if on { "LIVE" } else { "BUS ONLY" }),
+                false,
+            );
+        }
+    }
+    if toggle_route_to_master {
+        if let Some((name, on)) =
+            toggle_rack_flag(app, rack_id, &mut param_dirty, |r| &mut r.route_to_master)
+        {
+            app.set_status(
+                format!("Rack '{name}' -> Master {}", if on { "ON" } else { "OFF" }),
+                false,
+            );
+        }
+    }
+    if let Some((s_idx, toggle)) = slot_toggle {
+        let valid_slot = app
+            .session
+            .racks
+            .iter()
+            .any(|r| r.id == rack_id && s_idx < r.slots.len());
+        if valid_slot {
+            app.push_undo_checkpoint();
+            let mut status_msg: Option<String> = None;
+            if let Some(rack) = app.session.racks.iter_mut().find(|r| r.id == rack_id) {
+                let rack_name = rack.name.clone();
+                if let Some(slot) = rack.slots.get_mut(s_idx) {
+                    match toggle {
+                        SlotToggleAction::ToggleLed => {
+                            if slot.bypassed {
+                                slot.bypassed = false;
+                                slot.enabled = true;
+                            } else {
+                                slot.enabled = !slot.enabled;
+                            }
+                            status_msg = Some(format!(
+                                "{rack_name} > {} {}",
+                                slot.name,
+                                if slot.enabled { "Enabled" } else { "Disabled" }
+                            ));
+                        }
+                        SlotToggleAction::ToggleEnabled => {
+                            slot.enabled = !slot.enabled;
+                            status_msg = Some(format!(
+                                "{rack_name} > {} {}",
+                                slot.name,
+                                if slot.enabled { "Enabled" } else { "Disabled" }
+                            ));
+                        }
+                        SlotToggleAction::ToggleBypass => {
+                            slot.bypassed = !slot.bypassed;
+                            status_msg = Some(format!(
+                                "{rack_name} > {} {}",
+                                slot.name,
+                                if slot.bypassed { "Bypassed" } else { "Active" }
+                            ));
+                        }
+                        SlotToggleAction::ResetGainMix => {
+                            slot.gain_db = 0.0;
+                            slot.wet_mix = 1.0;
+                            status_msg = Some(format!("{rack_name} > {} gain/mix reset", slot.name));
+                        }
+                    }
+                    param_dirty = true;
+                }
+            }
+            if let Some(msg) = status_msg {
+                app.set_status(msg, false);
+            }
+        }
+    }
     if let Some((src_id, src_gid, delta_db)) = inspector_gain_delta {
         let selected_snapshot = app.selected_rack_ids.clone();
         propagate_grouped_gain_delta(
@@ -2617,6 +2823,8 @@ fn draw_inspector_header(
     rack_index: usize,
     rack_total: usize,
     param_dirty: &mut bool,
+    toggle_receive_input: &mut bool,
+    toggle_route_to_master: &mut bool,
     remove_rack: &mut bool,
     duplicate_rack: &mut bool,
     move_rack_delta: &mut Option<isize>,
@@ -2641,21 +2849,25 @@ fn draw_inspector_header(
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let in_label = if rack.receive_input {
+                let mut recv_in = rack.receive_input;
+                let in_label = if recv_in {
                     "Input: LIVE"
                 } else {
                     "Input: BUS ONLY"
                 };
-                *param_dirty |= theme::draw_hardware_toggle(
+                if theme::draw_hardware_toggle(
                     ui,
-                    &mut rack.receive_input,
+                    &mut recv_in,
                     in_label,
                     FL_MINT_GREEN,
                     TEXT_ON_ACCENT,
                     108.0,
                 )
                 .on_hover_text("Toggle live audio input into this strip (off for Aux Bus-only)")
-                .changed();
+                .changed()
+                {
+                    *toggle_receive_input = true;
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut to_master = rack.route_to_master;
@@ -2675,8 +2887,7 @@ fn draw_inspector_header(
                     .on_hover_text("Toggle direct green cable routing to Master (M)")
                     .clicked()
                     {
-                        rack.route_to_master = to_master;
-                        *param_dirty = true;
+                        *toggle_route_to_master = true;
                     }
                 });
             });
@@ -2733,8 +2944,16 @@ fn draw_inspector_header(
     });
 }
 
+enum SlotToggleAction {
+    ToggleLed,
+    ToggleEnabled,
+    ToggleBypass,
+    ResetGainMix,
+}
+
 struct InspectorSlotAction {
     param_dirty: bool,
+    slot_toggle: Option<SlotToggleAction>,
     move_up: bool,
     move_down: bool,
     duplicate: bool,
@@ -2762,6 +2981,7 @@ fn draw_inspector_slot_row(
 ) -> InspectorSlotAction {
     let mut act = InspectorSlotAction {
         param_dirty: false,
+        slot_toggle: None,
         move_up: false,
         move_down: false,
         duplicate: false,
@@ -2863,13 +3083,7 @@ fn draw_inspector_slot_row(
                         },
                     );
                     if led_resp.clicked() {
-                        if slot.bypassed {
-                            slot.bypassed = false;
-                            slot.enabled = true;
-                        } else {
-                            slot.enabled = !slot.enabled;
-                        }
-                        act.param_dirty = true;
+                        act.slot_toggle = Some(SlotToggleAction::ToggleLed);
                     }
 
                     let mut mix_pct = slot.wet_mix * 100.0;
@@ -2992,8 +3206,7 @@ fn draw_inspector_slot_row(
                     )
                     .changed()
                     {
-                        slot.bypassed = byp;
-                        act.param_dirty = true;
+                        act.slot_toggle = Some(SlotToggleAction::ToggleBypass);
                     }
                     if latency.audio_running {
                         if let Some(&smp) = latency.slot_latencies.get(&slot.id) {
@@ -3102,16 +3315,14 @@ fn draw_slot_context_menu(
         .button(if slot.enabled { "Disable Plugin" } else { "Enable Plugin" })
         .clicked()
     {
-        slot.enabled = !slot.enabled;
-        act.param_dirty = true;
+        act.slot_toggle = Some(SlotToggleAction::ToggleEnabled);
         ui.close();
     }
     if ui
         .button(if slot.bypassed { "Unbypass" } else { "Bypass" })
         .clicked()
     {
-        slot.bypassed = !slot.bypassed;
-        act.param_dirty = true;
+        act.slot_toggle = Some(SlotToggleAction::ToggleBypass);
         ui.close();
     }
     ui.separator();
@@ -3137,9 +3348,7 @@ fn draw_slot_context_menu(
     if (slot.gain_db.abs() > f32::EPSILON || (slot.wet_mix - 1.0).abs() > 0.001)
         && ui.button("Reset Gain & Mix").clicked()
     {
-        slot.gain_db = 0.0;
-        slot.wet_mix = 1.0;
-        act.param_dirty = true;
+        act.slot_toggle = Some(SlotToggleAction::ResetGainMix);
         ui.close();
     }
     ui.separator();

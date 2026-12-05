@@ -26,22 +26,34 @@ type InitDllFn = unsafe extern "system" fn() -> bool;
 type ExitDllFn = unsafe extern "system" fn() -> bool;
 
 struct Vst3DllEntry {
+    // Keep the plugin factory alive for as long as any slot/guard uses this DLL; wrappers like
+    // WaveShell store raw back-pointers into factory-owned state until IComponent::terminate().
+    // Must be released before calling `ExitDll` or unloading `lib`.
+    factory: Option<ComPtr<IPluginFactory>>,
     lib: Library,
     exit_fn: Option<ExitDllFn>,
     canonical_path: PathBuf,
 }
 
+// SAFETY: Access to `Vst3DllEntry` and its retained `IPluginFactory` is refcounted via `Arc`
+// and synchronized through `module_cache()`; COM teardown runs after all plugin instances drop.
+unsafe impl Send for Vst3DllEntry {}
+unsafe impl Sync for Vst3DllEntry {}
+
 impl Drop for Vst3DllEntry {
     fn drop(&mut self) {
+        let had_factory = self.factory.take().is_some();
         if let Some(exit) = self.exit_fn {
             unsafe {
                 let _ = exit();
             }
         }
-        if let Ok(mut map) = module_cache().lock() {
-            if let Some(weak) = map.get(&self.canonical_path) {
-                if weak.strong_count() == 0 {
-                    map.remove(&self.canonical_path);
+        if had_factory {
+            if let Ok(mut map) = module_cache().lock() {
+                if let Some(weak) = map.get(&self.canonical_path) {
+                    if weak.strong_count() == 0 {
+                        map.remove(&self.canonical_path);
+                    }
                 }
             }
         }
@@ -53,7 +65,8 @@ fn module_cache() -> &'static Mutex<HashMap<PathBuf, Weak<Vst3DllEntry>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Refcounted handle to a loaded VST3 module so `InitDll`/`ExitDll` stay balanced across slots.
+/// Refcounted handle to a loaded VST3 module so `InitDll`/`ExitDll` and `IPluginFactory`
+/// stay alive and balanced across all active plugin slots.
 pub(crate) struct Vst3ModuleGuard {
     _entry: Arc<Vst3DllEntry>,
 }
@@ -69,6 +82,47 @@ fn normalized_module_path(path: &Path) -> PathBuf {
     canonical
 }
 
+fn load_vst3_entry(path: &Path, canonical: &Path) -> Result<Vst3DllEntry, PluginError> {
+    let lib = unsafe { Library::new(canonical) }.map_err(|e| PluginError::BinaryLoad {
+        path: path.to_path_buf(),
+        detail: e.to_string(),
+    })?;
+
+    if let Ok(init_fn) = unsafe { lib.get::<InitDllFn>(b"InitDll\0") } {
+        if !unsafe { init_fn() } {
+            return Err(PluginError::InitFailed {
+                context: "InitDll",
+                detail: format!("VST3 InitDll returned false for '{}'", path.display()),
+            });
+        }
+    }
+    let exit_fn = unsafe { lib.get::<ExitDllFn>(b"ExitDll\0") }
+        .ok()
+        .map(|s| *s);
+
+    let mut entry = Vst3DllEntry {
+        factory: None,
+        lib,
+        exit_fn,
+        canonical_path: canonical.to_path_buf(),
+    };
+
+    let get_factory: libloading::Symbol<GetPluginFactoryFn> =
+        unsafe { entry.lib.get(b"GetPluginFactory\0") }.map_err(|e| PluginError::BinaryLoad {
+            path: path.to_path_buf(),
+            detail: format!("missing GetPluginFactory: {e}"),
+        })?;
+
+    let raw_factory = unsafe { get_factory() };
+    let factory =
+        unsafe { ComPtr::from_raw(raw_factory) }.ok_or_else(|| PluginError::BinaryLoad {
+            path: path.to_path_buf(),
+            detail: "GetPluginFactory returned null".to_string(),
+        })?;
+    entry.factory = Some(factory);
+    Ok(entry)
+}
+
 impl Vst3ModuleGuard {
     pub(crate) fn load_factory(path: &Path) -> Result<(Self, ComPtr<IPluginFactory>), PluginError> {
         let canonical = normalized_module_path(path);
@@ -79,47 +133,16 @@ impl Vst3ModuleGuard {
             if let Some(existing) = cache.get(&canonical).and_then(Weak::upgrade) {
                 existing
             } else {
-                let lib = unsafe { Library::new(&canonical) }.map_err(|e| PluginError::BinaryLoad {
-                    path: path.to_path_buf(),
-                    detail: e.to_string(),
-                })?;
-
-                if let Ok(init_fn) = unsafe { lib.get::<InitDllFn>(b"InitDll\0") } {
-                    if !unsafe { init_fn() } {
-                        return Err(PluginError::InitFailed {
-                            context: "InitDll",
-                            detail: format!("VST3 InitDll returned false for '{}'", path.display()),
-                        });
-                    }
-                }
-                let exit_fn = unsafe { lib.get::<ExitDllFn>(b"ExitDll\0") }
-                    .ok()
-                    .map(|s| *s);
-
-                let created = Arc::new(Vst3DllEntry {
-                    lib,
-                    exit_fn,
-                    canonical_path: canonical.clone(),
-                });
+                let created = Arc::new(load_vst3_entry(path, &canonical)?);
                 cache.insert(canonical, Arc::downgrade(&created));
                 created
             }
         };
 
-        let get_factory: libloading::Symbol<GetPluginFactoryFn> =
-            unsafe { entry.lib.get(b"GetPluginFactory\0") }.map_err(|e| {
-                PluginError::BinaryLoad {
-                    path: path.to_path_buf(),
-                    detail: format!("missing GetPluginFactory: {e}"),
-                }
-            })?;
-
-        let raw_factory = unsafe { get_factory() };
-        let factory =
-            unsafe { ComPtr::from_raw(raw_factory) }.ok_or_else(|| PluginError::BinaryLoad {
-                path: path.to_path_buf(),
-                detail: "GetPluginFactory returned null".to_string(),
-            })?;
+        let factory = entry.factory.clone().ok_or_else(|| PluginError::BinaryLoad {
+            path: path.to_path_buf(),
+            detail: "cached VST3 module has no IPluginFactory".to_string(),
+        })?;
 
         Ok((Self { _entry: entry }, factory))
     }
@@ -870,5 +893,14 @@ mod tests {
         }
         changes.clear();
         assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn load_factory_returns_error_on_missing_module() {
+        let missing = std::path::Path::new("__nonexistent_stagehost_vst3_module__.vst3");
+        let err = super::Vst3ModuleGuard::load_factory(missing)
+            .err()
+            .expect("missing module should fail");
+        assert!(matches!(err, crate::PluginError::BinaryLoad { .. }));
     }
 }

@@ -12,8 +12,9 @@ use session_core::{
 use uuid::Uuid;
 
 use crate::app::{
-    app_config_path, app_preferences_path, is_builtin_shortcut, KeybindDraftAction,
-    PendingSessionAction, PluginFilterFormat, PluginFilterRole, SettingsCategory, StageHostApp,
+    app_config_path, app_preferences_path, is_builtin_shortcut, is_valid_keybind_combo,
+    KeybindDraftAction, PendingSessionAction, PluginFilterFormat, PluginFilterRole,
+    SettingsCategory, StageHostApp,
 };
 use crate::file_dialog;
 use crate::theme::{
@@ -171,11 +172,13 @@ pub fn draw_menu_bar(app: &mut StageHostApp, ui: &mut egui::Ui) {
             if ui.button("Add Empty Rack").clicked() {
                 app.push_undo_checkpoint();
                 let next_idx = app.session.racks.len() + 1;
-                let rack = RackConfig::new(format!("Insert {next_idx}"));
+                let name = format!("Insert {next_idx}");
+                let rack = RackConfig::new(name.clone());
                 let id = rack.id;
                 app.add_rack_incremental(rack);
                 app.selected_rack_id = Some(id);
                 app.mark_autosave_dirty();
+                app.set_status(format!("Added rack '{name}'"), false);
                 ui.close();
             }
             if ui.button("Scan VST3 / CLAP Plugins...").clicked() {
@@ -366,6 +369,14 @@ fn draw_quick_monitor_controls(app: &mut StageHostApp, ui: &mut egui::Ui) {
         app.input_enabled = !in_muted;
         app.sync_input_config_to_engine();
         app.save_preferences();
+        app.set_status(
+            if app.input_enabled {
+                "Live Input ON"
+            } else {
+                "Live Input MUTED"
+            },
+            false,
+        );
     }
 
     if !app.show_io_strip {
@@ -385,108 +396,166 @@ fn draw_quick_monitor_controls(app: &mut StageHostApp, ui: &mut egui::Ui) {
 }
 
 pub fn draw_bottom_status_bar(app: &StageHostApp, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        let (msg, is_error) = app
-            .status_banner
-            .as_ref()
-            .map(|(m, e)| (m.as_str(), *e))
-            .unwrap_or(("Ready", false));
-        let led_color = if is_error {
-            AUDIO_RED
-        } else if app.audio_engine.is_running() {
-            AUDIO_GREEN
-        } else {
-            TEXT_MUTED
-        };
-        theme::draw_led_indicator(ui, is_error || app.audio_engine.is_running(), led_color);
-        ui.label(
-            RichText::new(msg)
-                .small()
-                .color(if is_error { AUDIO_RED } else { TEXT_SECONDARY }),
-        );
+    let row_h = 18.0;
+    let full_width = ui.available_width().max(160.0);
+    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(full_width, row_h), egui::Sense::hover());
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let t = &app.telemetry;
-            let cpu_color = if t.cpu_load_pct > 80.0 {
-                AUDIO_RED
-            } else if t.cpu_load_pct > 55.0 {
+    let mut right_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(row_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    draw_status_telemetry(&mut right_ui, app);
+
+    let right_used_min_x = right_ui.min_rect().left();
+    let left_max_x = (right_used_min_x - 10.0).max(row_rect.left() + 80.0);
+    let left_rect = egui::Rect::from_min_max(
+        row_rect.min,
+        egui::pos2(left_max_x, row_rect.bottom()),
+    );
+
+    let mut left_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    draw_status_activity_banner(&mut left_ui, app);
+}
+
+fn draw_status_activity_banner(ui: &mut egui::Ui, app: &StageHostApp) {
+    let (live_busy, msg, is_error) = if let Some(ref pending) = app.pending_ui_config_load {
+        (true, format!("Loading config '{}'...", pending.label), false)
+    } else if app.is_scanning_plugins() {
+        (true, "Scanning VST3 / VST2 / CLAP plugins...".to_string(), false)
+    } else if app.driver_notes_loading {
+        (true, "Probing ASIO audio driver...".to_string(), false)
+    } else if let Some((ref banner_msg, is_err)) = app.status_banner {
+        (false, banner_msg.clone(), is_err)
+    } else if app.audio_engine.is_running() {
+        (false, "Audio engine ready".to_string(), false)
+    } else {
+        (false, "Ready (Audio Stopped)".to_string(), false)
+    };
+
+    let is_fresh = app
+        .status_updated_at
+        .is_some_and(|ts| ts.elapsed().as_secs_f32() < 3.0);
+
+    let led_color = if is_error {
+        AUDIO_RED
+    } else if live_busy {
+        ACCENT_AMBER
+    } else if app.audio_engine.is_running() {
+        AUDIO_GREEN
+    } else {
+        TEXT_MUTED
+    };
+    theme::draw_led_indicator(
+        ui,
+        is_error || live_busy || app.audio_engine.is_running(),
+        led_color,
+    );
+
+    if live_busy {
+        ui.add(egui::Spinner::new().size(11.0));
+    }
+
+    let text_color = if is_error {
+        AUDIO_RED
+    } else if live_busy {
+        ACCENT_AMBER
+    } else if is_fresh {
+        AUDIO_GREEN
+    } else {
+        TEXT_SECONDARY
+    };
+
+    let lbl_resp = ui.add(egui::Label::new(RichText::new(&msg).small().color(text_color)).truncate());
+    if !msg.is_empty() {
+        lbl_resp.on_hover_text(&msg);
+    }
+}
+
+fn draw_status_telemetry(ui: &mut egui::Ui, app: &StageHostApp) {
+    let t = &app.telemetry;
+    let cpu_color = if t.cpu_load_pct > 80.0 {
+        AUDIO_RED
+    } else if t.cpu_load_pct > 55.0 {
+        AUDIO_YELLOW
+    } else {
+        TEXT_SECONDARY
+    };
+    ui.label(
+        RichText::new(format!("XRuns: {}", t.xrun_count))
+            .small()
+            .monospace()
+            .color(if t.xrun_count > 0 {
                 AUDIO_YELLOW
             } else {
-                TEXT_SECONDARY
-            };
-            ui.label(
-                RichText::new(format!("XRuns: {}", t.xrun_count))
-                    .small()
-                    .monospace()
-                    .color(if t.xrun_count > 0 {
-                        AUDIO_YELLOW
-                    } else {
-                        TEXT_MUTED
-                    }),
-            );
-            ui.separator();
-            ui.label(
-                RichText::new(format!("CPU {:.1}%", t.cpu_load_pct))
-                    .small()
-                    .monospace()
-                    .color(cpu_color),
-            );
-            ui.separator();
-            ui.label(
-                RichText::new(format!("{} Hz / {} smp", t.sample_rate, t.buffer_frames))
-                    .small()
-                    .monospace()
-                    .color(TEXT_SECONDARY),
-            );
-            ui.separator();
-            let sr_safe = if t.sample_rate > 0 {
-                t.sample_rate
-            } else {
-                app.selected_sample_rate.max(8_000)
-            };
-            let buf_frames = if app.audio_engine.is_running() && t.buffer_frames > 0 {
-                t.buffer_frames
-            } else {
-                app.selected_buffer_frames
-            };
-            let buf_ms = format_delay_ms(buf_frames, sr_safe);
-            let fx_smp = if app.audio_engine.is_running() {
-                t.plugin_latency_samples
-            } else {
-                0
-            };
-            let fx_ms = format_delay_ms(fx_smp, sr_safe);
-            let total_ms = buf_ms + fx_ms;
-            let delay_label = if fx_smp > 0 {
-                format!("Delay: {total_ms:.1} ms (Buf {buf_ms:.1} + FX {fx_ms:.1})")
-            } else {
-                format!("Delay: {buf_ms:.1} ms")
-            };
-            let delay_color = if fx_smp > 0 {
-                ACCENT_AMBER
-            } else {
-                TEXT_SECONDARY
-            };
-            ui.label(
-                RichText::new(delay_label)
-                    .small()
-                    .monospace()
-                    .color(delay_color),
-            )
-            .on_hover_ui(move |ui| {
-                ui.label(format!(
-                    "Audio buffer: {buf_frames} smp ({buf_ms:.2} ms)\nActive plugin chain delay: {fx_smp} smp ({fx_ms:.2} ms)\nTotal buffer + plugin delay: {total_ms:.2} ms"
-                ));
-            });
-            ui.separator();
-            let out_name = if app.audio_engine.is_running() {
-                app.audio_engine.active_device_name()
-            } else {
-                "Audio Stopped"
-            };
-            ui.label(RichText::new(out_name).small().color(TEXT_MUTED));
-        });
+                TEXT_MUTED
+            }),
+    );
+    ui.separator();
+    ui.label(
+        RichText::new(format!("CPU {:.1}%", t.cpu_load_pct))
+            .small()
+            .monospace()
+            .color(cpu_color),
+    );
+    ui.separator();
+    ui.label(
+        RichText::new(format!("{} Hz / {} smp", t.sample_rate, t.buffer_frames))
+            .small()
+            .monospace()
+            .color(TEXT_SECONDARY),
+    );
+    ui.separator();
+    let sr_safe = if t.sample_rate > 0 {
+        t.sample_rate
+    } else {
+        app.selected_sample_rate.max(8_000)
+    };
+    let buf_frames = if app.audio_engine.is_running() && t.buffer_frames > 0 {
+        t.buffer_frames
+    } else {
+        app.selected_buffer_frames
+    };
+    let buf_ms = format_delay_ms(buf_frames, sr_safe);
+    let fx_smp = if app.audio_engine.is_running() {
+        t.plugin_latency_samples
+    } else {
+        0
+    };
+    let fx_ms = format_delay_ms(fx_smp, sr_safe);
+    let total_ms = buf_ms + fx_ms;
+    let delay_label = if fx_smp > 0 {
+        format!("Delay: {total_ms:.1} ms (Buf {buf_ms:.1} + FX {fx_ms:.1})")
+    } else {
+        format!("Delay: {buf_ms:.1} ms")
+    };
+    let delay_color = if fx_smp > 0 {
+        ACCENT_AMBER
+    } else {
+        TEXT_SECONDARY
+    };
+    ui.label(
+        RichText::new(delay_label)
+            .small()
+            .monospace()
+            .color(delay_color),
+    )
+    .on_hover_ui(move |ui| {
+        ui.label(format!(
+            "Audio buffer: {buf_frames} smp ({buf_ms:.2} ms)\nActive plugin chain delay: {fx_smp} smp ({fx_ms:.2} ms)\nTotal buffer + plugin delay: {total_ms:.2} ms"
+        ));
     });
+    ui.separator();
+    let out_name = if app.audio_engine.is_running() {
+        app.audio_engine.active_device_name()
+    } else {
+        "Audio Stopped"
+    };
+    ui.label(RichText::new(out_name).small().color(TEXT_MUTED));
 }
 
 pub fn draw_left_sidebar(app: &mut StageHostApp, ui: &mut egui::Ui) {
@@ -3452,7 +3521,7 @@ fn draw_keybindings_modal(app: &mut StageHostApp, ctx: &egui::Context) {
         return;
     }
     let mut open = app.show_keybindings;
-    let mut discard_draft_on_close = false;
+    let mut commit_draft_on_close = false;
 
     let builder = egui::ViewportBuilder::default()
         .with_title("Key Bindings (Plugin & Rack Shortcuts) - StageHost")
@@ -3478,7 +3547,7 @@ fn draw_keybindings_modal(app: &mut StageHostApp, ctx: &egui::Context) {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let has_pending_draft = !app.keybind_draft_combo.key.is_empty();
+                    let has_pending_draft = is_valid_keybind_combo(&app.keybind_draft_combo);
                     let footer_w = ui.available_width();
                     let btn_w = if has_pending_draft { 216.0 } else { 96.0 };
                     ui.allocate_ui_with_layout(
@@ -3487,7 +3556,7 @@ fn draw_keybindings_modal(app: &mut StageHostApp, ctx: &egui::Context) {
                         |ui| {
                             let hint_txt = if has_pending_draft {
                                 format!(
-                                    "Pending key '{}' will be saved on Close",
+                                    "Pending key '{}' — click '+ Add Keybind' or 'Save & Close'",
                                     app.keybind_draft_combo.display_label()
                                 )
                             } else {
@@ -3519,13 +3588,13 @@ fn draw_keybindings_modal(app: &mut StageHostApp, ctx: &egui::Context) {
                                     )
                                     .clicked()
                                 {
+                                    commit_draft_on_close = true;
                                     open = false;
                                 }
                                 if ui
                                     .add_sized([92.0, 24.0], egui::Button::new("Discard"))
                                     .clicked()
                                 {
-                                    discard_draft_on_close = true;
                                     open = false;
                                 }
                             } else if ui
@@ -3575,10 +3644,10 @@ fn draw_keybindings_modal(app: &mut StageHostApp, ctx: &egui::Context) {
     });
 
     if !open {
-        if discard_draft_on_close {
-            app.clear_keybind_draft_combo();
-        } else if !app.keybind_draft_combo.key.is_empty() {
+        if commit_draft_on_close && is_valid_keybind_combo(&app.keybind_draft_combo) {
             app.commit_keybind_draft();
+        } else {
+            app.clear_keybind_draft_combo();
         }
         app.show_keybindings = false;
         app.keybind_learn_target_id = None;
@@ -3686,8 +3755,15 @@ fn draw_keybindings_list(app: &mut StageHostApp, ui: &mut egui::Ui) {
                                         };
                                     }
 
+                                    let missing_combo_mod = !is_valid_keybind_combo(&binding.combo);
                                     let has_conflict = builtin_conflict || dup_count > 1;
-                                    let reserved_tail = if has_conflict { 86.0 } else { 28.0 };
+                                    let reserved_tail = if missing_combo_mod {
+                                        112.0
+                                    } else if has_conflict {
+                                        86.0
+                                    } else {
+                                        28.0
+                                    };
                                     let flex_w = (ui.available_width() - reserved_tail).max(160.0);
                                     let target_w = (flex_w * 0.56).floor();
                                     let action_w = (flex_w - target_w - 8.0).max(60.0);
@@ -3722,7 +3798,16 @@ fn draw_keybindings_list(app: &mut StageHostApp, ui: &mut egui::Ui) {
                                             .on_hover_text(action_label);
                                         },
                                     );
-                                    if has_conflict {
+                                    if missing_combo_mod {
+                                        ui.label(
+                                            RichText::new("Need Ctrl/Alt")
+                                                .small()
+                                                .color(AUDIO_YELLOW),
+                                        )
+                                        .on_hover_text(
+                                            "Single typing key is disabled to prevent accidental triggers. Click the key button to rebind with Ctrl/Alt or F1-F12.",
+                                        );
+                                    } else if has_conflict {
                                         ui.label(
                                             RichText::new("Conflict")
                                                 .small()
@@ -4106,7 +4191,7 @@ fn draw_keybinding_creator(app: &mut StageHostApp, ui: &mut egui::Ui) {
                 } else {
                     !app.session.racks.is_empty()
                 };
-                let key_ready = !app.keybind_draft_combo.key.is_empty();
+                let key_ready = is_valid_keybind_combo(&app.keybind_draft_combo);
                 let add_btn = if target_ready && key_ready {
                     egui::Button::new(
                         RichText::new("+ Add Keybind")
@@ -4121,7 +4206,19 @@ fn draw_keybinding_creator(app: &mut StageHostApp, ui: &mut egui::Ui) {
                     app.commit_keybind_draft();
                 }
 
-                if is_builtin_shortcut(&app.keybind_draft_combo) {
+                if app.keybind_learn_draft {
+                    ui.label(
+                        RichText::new("Use Ctrl/Alt combo (e.g. Ctrl+[) or F1-F12")
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                } else if !app.keybind_draft_combo.key.is_empty() && !key_ready {
+                    ui.label(
+                        RichText::new("Requires Ctrl/Alt combination or F1-F12")
+                            .small()
+                            .color(AUDIO_YELLOW),
+                    );
+                } else if is_builtin_shortcut(&app.keybind_draft_combo) {
                     ui.label(
                         RichText::new("Conflicts with built-in shortcut")
                             .small()

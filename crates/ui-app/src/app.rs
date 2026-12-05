@@ -240,6 +240,7 @@ pub struct StageHostApp {
     pub expanded_param_slots: HashSet<Uuid>,
     pub expanded_sidechain_slots: HashSet<Uuid>,
     pub status_banner: Option<(String, bool)>,
+    pub status_updated_at: Option<Instant>,
     saved_session_baseline: SessionConfig,
     pub startup_config_path: Option<PathBuf>,
     pub last_saved_session_path: Option<PathBuf>,
@@ -247,6 +248,7 @@ pub struct StageHostApp {
     global_hotkey: Option<GlobalHotkeyListener>,
     system_tray: Option<SystemTrayHandle>,
     recent_keybind_triggers: Vec<(KeyComboSpec, Instant)>,
+    last_keybind_learn_finished: Option<Instant>,
     tuner: StageTuner,
     ui_ctx: Option<egui::Context>,
     wake_signal: Option<UiWakeSignal>,
@@ -516,6 +518,7 @@ impl StageHostApp {
             expanded_param_slots: HashSet::new(),
             expanded_sidechain_slots: HashSet::new(),
             status_banner: None,
+            status_updated_at: None,
             saved_session_baseline: SessionConfig::default(),
             startup_config_path: prefs.startup_config_path.clone(),
             last_saved_session_path: prefs.last_session_path.clone(),
@@ -523,6 +526,7 @@ impl StageHostApp {
             global_hotkey: GlobalHotkeyListener::start(wake_signal.clone()),
             system_tray: SystemTrayHandle::start(wake_signal.clone()),
             recent_keybind_triggers: Vec::new(),
+            last_keybind_learn_finished: None,
             tuner: StageTuner::new(prefs.sample_rate.max(8_000) as f64),
             ui_ctx,
             wake_signal: Some(wake_signal),
@@ -892,6 +896,7 @@ impl StageHostApp {
             info!("{text}");
         }
         self.status_banner = Some((text, is_error));
+        self.status_updated_at = Some(Instant::now());
     }
 
     pub fn refresh_devices(&mut self) {
@@ -1025,7 +1030,6 @@ impl StageHostApp {
                 self.cached_driver_notes = self.audio_engine.active_driver_notes().cloned();
                 self.driver_notes_error = None;
                 self.test_tone_enabled = false;
-                self.status_banner = None;
                 self.tuner.set_sample_rate(self.audio_engine.active_sample_rate().max(8_000) as f64);
                 self.ui_visible_sent = !self.hidden_to_tray;
                 let _ = self
@@ -1039,6 +1043,12 @@ impl StageHostApp {
                     .send_command(EngineCommand::SetOutputMuted(self.output_muted));
                 if self.tuner_enabled {
                     let _ = self.audio_engine.send_command(EngineCommand::SetTunerEnabled(true));
+                }
+                if !self.status_banner.as_ref().is_some_and(|(_, is_err)| *is_err) {
+                    let dev = self.audio_engine.active_device_name().to_string();
+                    let sr = self.audio_engine.active_sample_rate();
+                    let buf = self.audio_engine.active_buffer_frames();
+                    self.set_status(format!("Audio active: {dev} ({sr} Hz / {buf} smp)"), false);
                 }
             }
             Err(err) => {
@@ -1857,7 +1867,9 @@ impl StageHostApp {
     }
 
     pub fn remove_rack_incremental(&mut self, rack_id: Uuid) {
+        let mut removed_name: Option<String> = None;
         if let Some(rack) = self.session.racks.iter().find(|r| r.id == rack_id) {
+            removed_name = Some(rack.name.clone());
             for slot in &rack.slots {
                 if let Some(mut handle) = self.slot_ui_handles.remove(&slot.id) {
                     handle.close_editor();
@@ -1893,6 +1905,9 @@ impl StageHostApp {
                 .send_command(EngineCommand::RemoveRack { rack_id });
             self.sync_params_to_engine();
         }
+        if let Some(name) = removed_name {
+            self.set_status(format!("Removed rack '{name}'"), false);
+        }
     }
 
     pub fn remove_slot_incremental(&mut self, rack_id: Uuid, slot_idx: usize) {
@@ -1902,6 +1917,7 @@ impl StageHostApp {
         if slot_idx >= rack.slots.len() {
             return;
         }
+        let rack_name = rack.name.clone();
         let removed = rack.slots.remove(slot_idx);
         if let Some(mut handle) = self.slot_ui_handles.remove(&removed.id) {
             handle.close_editor();
@@ -1920,6 +1936,7 @@ impl StageHostApp {
             });
             self.sync_input_capture_state();
         }
+        self.set_status(format!("Removed '{}' from '{rack_name}'", removed.name), false);
     }
 
     pub fn sync_slot_order_to_engine(&mut self, rack_id: Uuid) {
@@ -2416,6 +2433,13 @@ impl StageHostApp {
         if self.keybind_draft_combo.key.is_empty() {
             return false;
         }
+        if !is_valid_keybind_combo(&self.keybind_draft_combo) {
+            self.set_status(
+                "Keybind must use a Ctrl/Alt combination (e.g. Ctrl+[) or F1-F12",
+                true,
+            );
+            return false;
+        }
         let action = if self.keybind_draft_action == KeybindDraftAction::LoadSessionFile {
             let Some(entry_id) = self
                 .keybind_draft_session_entry_id
@@ -2542,6 +2566,8 @@ impl StageHostApp {
             }
             self.set_status(format!("Added keybind {}", combo.display_label()), false);
         }
+        self.keybind_learn_draft = false;
+        self.keybind_learn_target_id = None;
         self.clear_keybind_draft_combo();
         true
     }
@@ -2640,6 +2666,12 @@ impl StageHostApp {
         self.show_keybindings = true;
     }
 
+    fn is_in_post_learn_cooldown(&self) -> bool {
+        const POST_LEARN_COOLDOWN: Duration = Duration::from_millis(250);
+        self.last_keybind_learn_finished
+            .is_some_and(|ts| ts.elapsed() < POST_LEARN_COOLDOWN)
+    }
+
     /// Handles Escape cancellation and key capture while Key Bindings learn mode is active.
     pub fn handle_keybind_learn_input(&mut self, ctx: &egui::Context) -> bool {
         let is_learning =
@@ -2650,10 +2682,22 @@ impl StageHostApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.keybind_learn_target_id = None;
             self.keybind_learn_draft = false;
+            self.last_keybind_learn_finished = Some(Instant::now());
             return true;
         }
         if self.show_keybindings {
             if let Some(combo) = capture_pressed_key_combo(ctx) {
+                if !is_valid_keybind_combo(&combo) {
+                    self.set_status(
+                        format!(
+                            "Single key '{}' is not allowed; press with Ctrl or Alt (e.g. Ctrl+{})",
+                            combo.display_label(),
+                            combo.key
+                        ),
+                        true,
+                    );
+                    return true;
+                }
                 if let Some(binding_id) = self.keybind_learn_target_id.take() {
                     self.push_undo_checkpoint();
                     if let Some(b) = self
@@ -2671,6 +2715,7 @@ impl StageHostApp {
                     self.keybind_draft_combo = combo;
                     self.keybind_learn_draft = false;
                 }
+                self.last_keybind_learn_finished = Some(Instant::now());
             }
             return true;
         }
@@ -2687,15 +2732,20 @@ impl StageHostApp {
             .map(GlobalHotkeyListener::poll_pressed)
             .unwrap_or_default();
 
-        if is_learning {
+        if is_learning || self.is_in_post_learn_cooldown() {
             return;
         }
 
-        // Only treat the user as typing when the StageHost window is focused and a TextEdit has focus.
-        let typing_in_text_edit = ctx.input(|i| i.focused) && ctx.text_edit_focused();
+        // Check `text_edit_focused()` across all egui viewports (including Insert Plugin / Options modals).
+        // Allow deliberate modifier/function combos like `Ctrl+[` or `F1-F12` even if a rack-name
+        // TextEdit is focused, while protecting standard text-editing shortcuts (`Ctrl+A/C/V/X/Z/Y`).
+        let typing_in_text_edit = ctx.text_edit_focused();
         let mut custom_triggered_builtin = false;
         for pressed in global_presses {
-            if typing_in_text_edit && !is_fn_or_mod_combo(&pressed) {
+            if !is_valid_keybind_combo(&pressed) {
+                continue;
+            }
+            if typing_in_text_edit && is_text_edit_shortcut(&pressed) {
                 continue;
             }
             if is_builtin_shortcut(&pressed) && self.has_matching_key_binding(&pressed) {
@@ -2714,9 +2764,11 @@ impl StageHostApp {
         }
 
         if typing_in_text_edit {
-            if let Some(pressed) = capture_pressed_key_combo(ctx) {
-                if is_fn_or_mod_combo(&pressed) {
-                    self.trigger_matching_key_bindings_deduped(&pressed);
+            if self.global_hotkey.is_none() {
+                if let Some(pressed) = capture_pressed_key_combo(ctx) {
+                    if is_valid_keybind_combo(&pressed) && !is_text_edit_shortcut(&pressed) {
+                        self.trigger_matching_key_bindings_deduped(&pressed);
+                    }
                 }
             }
             return;
@@ -2728,8 +2780,10 @@ impl StageHostApp {
 
         // Custom user keybindings take precedence over built-in shortcuts when triggered in-window.
         if let Some(pressed) = capture_pressed_key_combo(ctx) {
-            if self.has_matching_key_binding(&pressed) {
-                self.trigger_matching_key_bindings_deduped(&pressed);
+            if is_valid_keybind_combo(&pressed) && self.has_matching_key_binding(&pressed) {
+                if self.global_hotkey.is_none() {
+                    self.trigger_matching_key_bindings_deduped(&pressed);
+                }
                 return;
             }
         }
@@ -2805,27 +2859,35 @@ impl StageHostApp {
     pub(crate) fn execute_key_binding_action(&mut self, action: &KeyBindingAction) {
         match action {
             KeyBindingAction::ToggleSlotEnabled { rack_id, slot_id } => {
-                if let Some(slot) = self.find_slot_mut(*rack_id, *slot_id) {
-                    slot.enabled = !slot.enabled;
-                    let msg = format!(
-                        "Keybind: {} {}",
-                        slot.name,
-                        if slot.enabled { "Enabled" } else { "Disabled" }
-                    );
-                    self.sync_params_to_engine();
-                    self.set_status(msg, false);
+                if self.find_slot_mut(*rack_id, *slot_id).is_some() {
+                    self.push_undo_checkpoint();
+                    if let Some(slot) = self.find_slot_mut(*rack_id, *slot_id) {
+                        slot.enabled = !slot.enabled;
+                        let msg = format!(
+                            "Keybind: {} {}",
+                            slot.name,
+                            if slot.enabled { "Enabled" } else { "Disabled" }
+                        );
+                        self.sync_params_to_engine();
+                        self.mark_autosave_dirty();
+                        self.set_status(msg, false);
+                    }
                 }
             }
             KeyBindingAction::ToggleSlotBypass { rack_id, slot_id } => {
-                if let Some(slot) = self.find_slot_mut(*rack_id, *slot_id) {
-                    slot.bypassed = !slot.bypassed;
-                    let msg = format!(
-                        "Keybind: {} {}",
-                        slot.name,
-                        if slot.bypassed { "Bypassed" } else { "Active" }
-                    );
-                    self.sync_params_to_engine();
-                    self.set_status(msg, false);
+                if self.find_slot_mut(*rack_id, *slot_id).is_some() {
+                    self.push_undo_checkpoint();
+                    if let Some(slot) = self.find_slot_mut(*rack_id, *slot_id) {
+                        slot.bypassed = !slot.bypassed;
+                        let msg = format!(
+                            "Keybind: {} {}",
+                            slot.name,
+                            if slot.bypassed { "Bypassed" } else { "Active" }
+                        );
+                        self.sync_params_to_engine();
+                        self.mark_autosave_dirty();
+                        self.set_status(msg, false);
+                    }
                 }
             }
             KeyBindingAction::OpenSlotEditor { rack_id, slot_id } => {
@@ -2842,93 +2904,115 @@ impl StageHostApp {
                 param_id,
                 value,
             } => {
-                let name = if let Some(slot) = self.find_slot_mut(*rack_id, *slot_id) {
-                    slot.params.insert(*param_id, *value);
-                    Some(slot.name.clone())
-                } else {
-                    None
-                };
-                if let Some(slot_name) = name {
-                    self.set_slot_parameter(*rack_id, *slot_id, *param_id, *value);
-                    self.set_status(
-                        format!("Keybind: {slot_name} param #{param_id} -> {value:.3}"),
-                        false,
-                    );
+                if self.find_slot_mut(*rack_id, *slot_id).is_some() {
+                    self.push_undo_checkpoint();
+                    let slot_name = self.find_slot_mut(*rack_id, *slot_id).map(|slot| {
+                        slot.params.insert(*param_id, *value);
+                        slot.name.clone()
+                    });
+                    if let Some(slot_name) = slot_name {
+                        self.set_slot_parameter(*rack_id, *slot_id, *param_id, *value);
+                        self.mark_autosave_dirty();
+                        self.set_status(
+                            format!("Keybind: {slot_name} param #{param_id} -> {value:.3}"),
+                            false,
+                        );
+                    }
                 }
             }
             KeyBindingAction::ToggleRackMute { rack_id } => {
-                if let Some(rack) = self.session.racks.iter_mut().find(|r| r.id == *rack_id) {
-                    rack.muted = !rack.muted;
-                    let msg = format!(
-                        "Keybind: {} {}",
-                        rack.name,
-                        if rack.muted { "Muted" } else { "Unmuted" }
-                    );
-                    self.sync_params_to_engine();
-                    self.set_status(msg, false);
+                if self.session.racks.iter().any(|r| r.id == *rack_id) {
+                    self.push_undo_checkpoint();
+                    if let Some(rack) = self.session.racks.iter_mut().find(|r| r.id == *rack_id) {
+                        rack.muted = !rack.muted;
+                        let msg = format!(
+                            "Keybind: {} {}",
+                            rack.name,
+                            if rack.muted { "Muted" } else { "Unmuted" }
+                        );
+                        self.sync_params_to_engine();
+                        self.mark_autosave_dirty();
+                        self.set_status(msg, false);
+                    }
                 }
             }
             KeyBindingAction::ToggleRackSolo { rack_id } => {
-                if let Some(rack) = self.session.racks.iter_mut().find(|r| r.id == *rack_id) {
-                    rack.solo = !rack.solo;
-                    let msg = format!(
-                        "Keybind: {} {}",
-                        rack.name,
-                        if rack.solo { "Solo ON" } else { "Solo OFF" }
-                    );
-                    self.sync_params_to_engine();
-                    self.set_status(msg, false);
+                if self.session.racks.iter().any(|r| r.id == *rack_id) {
+                    self.push_undo_checkpoint();
+                    if let Some(rack) = self.session.racks.iter_mut().find(|r| r.id == *rack_id) {
+                        rack.solo = !rack.solo;
+                        let msg = format!(
+                            "Keybind: {} {}",
+                            rack.name,
+                            if rack.solo { "Solo ON" } else { "Solo OFF" }
+                        );
+                        self.sync_params_to_engine();
+                        self.mark_autosave_dirty();
+                        self.set_status(msg, false);
+                    }
                 }
             }
             KeyBindingAction::ToggleRackEnabled { rack_id } => {
-                if let Some(rack) = self.session.racks.iter_mut().find(|r| r.id == *rack_id) {
-                    rack.enabled = !rack.enabled;
-                    let msg = format!(
-                        "Keybind: {} {}",
-                        rack.name,
-                        if rack.enabled { "Enabled" } else { "Disabled" }
-                    );
-                    self.sync_params_to_engine();
-                    self.set_status(msg, false);
+                if self.session.racks.iter().any(|r| r.id == *rack_id) {
+                    self.push_undo_checkpoint();
+                    if let Some(rack) = self.session.racks.iter_mut().find(|r| r.id == *rack_id) {
+                        rack.enabled = !rack.enabled;
+                        let msg = format!(
+                            "Keybind: {} {}",
+                            rack.name,
+                            if rack.enabled { "Enabled" } else { "Disabled" }
+                        );
+                        self.sync_params_to_engine();
+                        self.mark_autosave_dirty();
+                        self.set_status(msg, false);
+                    }
                 }
             }
             KeyBindingAction::ToggleRackSend {
                 rack_id,
                 target_rack_id,
             } => {
-                let target_name = self
-                    .session
-                    .racks
-                    .iter()
-                    .find(|r| r.id == *target_rack_id)
-                    .map(|r| r.name.clone())
-                    .unwrap_or_else(|| "Target".to_string());
-                if let Some(rack) = self.session.racks.iter_mut().find(|r| r.id == *rack_id) {
-                    if let Some(send) = rack
-                        .sends
-                        .iter_mut()
-                        .find(|s| s.target_rack_id == *target_rack_id)
-                    {
-                        send.enabled = !send.enabled;
-                        let msg = format!(
-                            "Keybind: {} -> {} {}",
-                            rack.name,
-                            target_name,
-                            if send.enabled { "ON" } else { "OFF" }
-                        );
-                        self.sync_params_to_engine();
-                        self.set_status(msg, false);
+                let target_exists = self.session.racks.iter().any(|r| {
+                    r.id == *rack_id && r.sends.iter().any(|s| s.target_rack_id == *target_rack_id)
+                });
+                if target_exists {
+                    self.push_undo_checkpoint();
+                    let target_name = self
+                        .session
+                        .racks
+                        .iter()
+                        .find(|r| r.id == *target_rack_id)
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| "Target".to_string());
+                    if let Some(rack) = self.session.racks.iter_mut().find(|r| r.id == *rack_id) {
+                        if let Some(send) = rack
+                            .sends
+                            .iter_mut()
+                            .find(|s| s.target_rack_id == *target_rack_id)
+                        {
+                            send.enabled = !send.enabled;
+                            let msg = format!(
+                                "Keybind: {} -> {} {}",
+                                rack.name,
+                                target_name,
+                                if send.enabled { "ON" } else { "OFF" }
+                            );
+                            self.sync_params_to_engine();
+                            self.mark_autosave_dirty();
+                            self.set_status(msg, false);
+                        }
                     }
                 }
             }
             KeyBindingAction::ToggleMultiRackMute { rack_ids } => {
-                let mut targets: Vec<_> = self
-                    .session
-                    .racks
-                    .iter_mut()
-                    .filter(|r| rack_ids.contains(&r.id))
-                    .collect();
-                if !targets.is_empty() {
+                if self.session.racks.iter().any(|r| rack_ids.contains(&r.id)) {
+                    self.push_undo_checkpoint();
+                    let mut targets: Vec<_> = self
+                        .session
+                        .racks
+                        .iter_mut()
+                        .filter(|r| rack_ids.contains(&r.id))
+                        .collect();
                     let all_muted = targets.iter().all(|r| r.muted);
                     let next = !all_muted;
                     let count = targets.len();
@@ -2936,6 +3020,7 @@ impl StageHostApp {
                         r.muted = next;
                     }
                     self.sync_params_to_engine();
+                    self.mark_autosave_dirty();
                     self.set_status(
                         format!(
                             "Keybind: {count} Racks {}",
@@ -2946,13 +3031,14 @@ impl StageHostApp {
                 }
             }
             KeyBindingAction::ToggleMultiRackSolo { rack_ids } => {
-                let mut targets: Vec<_> = self
-                    .session
-                    .racks
-                    .iter_mut()
-                    .filter(|r| rack_ids.contains(&r.id))
-                    .collect();
-                if !targets.is_empty() {
+                if self.session.racks.iter().any(|r| rack_ids.contains(&r.id)) {
+                    self.push_undo_checkpoint();
+                    let mut targets: Vec<_> = self
+                        .session
+                        .racks
+                        .iter_mut()
+                        .filter(|r| rack_ids.contains(&r.id))
+                        .collect();
                     let all_solo = targets.iter().all(|r| r.solo);
                     let next = !all_solo;
                     let count = targets.len();
@@ -2960,6 +3046,7 @@ impl StageHostApp {
                         r.solo = next;
                     }
                     self.sync_params_to_engine();
+                    self.mark_autosave_dirty();
                     self.set_status(
                         format!(
                             "Keybind: {count} Racks Solo {}",
@@ -2970,13 +3057,14 @@ impl StageHostApp {
                 }
             }
             KeyBindingAction::ToggleMultiRackEnabled { rack_ids } => {
-                let mut targets: Vec<_> = self
-                    .session
-                    .racks
-                    .iter_mut()
-                    .filter(|r| rack_ids.contains(&r.id))
-                    .collect();
-                if !targets.is_empty() {
+                if self.session.racks.iter().any(|r| rack_ids.contains(&r.id)) {
+                    self.push_undo_checkpoint();
+                    let mut targets: Vec<_> = self
+                        .session
+                        .racks
+                        .iter_mut()
+                        .filter(|r| rack_ids.contains(&r.id))
+                        .collect();
                     let all_enabled = targets.iter().all(|r| r.enabled);
                     let next = !all_enabled;
                     let count = targets.len();
@@ -2984,6 +3072,7 @@ impl StageHostApp {
                         r.enabled = next;
                     }
                     self.sync_params_to_engine();
+                    self.mark_autosave_dirty();
                     self.set_status(
                         format!(
                             "Keybind: {count} Racks {}",
@@ -3253,12 +3342,14 @@ impl StageHostApp {
             expanded_param_slots: HashSet::new(),
             expanded_sidechain_slots: HashSet::new(),
             status_banner: None,
+            status_updated_at: None,
             startup_config_path: None,
             last_saved_session_path: None,
             last_saved_setlist_path: None,
             global_hotkey: None,
             system_tray: None,
             recent_keybind_triggers: Vec::new(),
+            last_keybind_learn_finished: None,
             tuner: StageTuner::new(48_000.0),
             ui_ctx: None,
             wake_signal: None,
@@ -3399,8 +3490,12 @@ impl StageHostApp {
                 .as_ref()
                 .map(GlobalHotkeyListener::poll_pressed)
                 .unwrap_or_default();
-            for combo in global_presses {
-                self.trigger_matching_key_bindings_deduped(&combo);
+            if !self.is_in_post_learn_cooldown() {
+                for combo in global_presses {
+                    if is_valid_keybind_combo(&combo) {
+                        self.trigger_matching_key_bindings_deduped(&combo);
+                    }
+                }
             }
             if self.pending_open_editor.is_some() {
                 self.hidden_to_tray = false;
@@ -3702,17 +3797,23 @@ const BINDABLE_KEYS: &[(egui::Key, &str)] = &[
 
 pub fn capture_pressed_key_combo(ctx: &egui::Context) -> Option<KeyComboSpec> {
     ctx.input(|i| {
-        let ctrl = i.modifiers.ctrl || i.modifiers.command;
-        let alt = i.modifiers.alt;
-        let shift = i.modifiers.shift;
-        for &(k, name) in BINDABLE_KEYS {
-            if i.key_pressed(k) {
-                return Some(KeyComboSpec {
-                    ctrl,
-                    alt,
-                    shift,
-                    key: name.to_string(),
-                });
+        for ev in &i.events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } = ev
+            {
+                if let Some(&(_, name)) = BINDABLE_KEYS.iter().find(|&&(k, _)| k == *key) {
+                    return Some(KeyComboSpec {
+                        ctrl: modifiers.ctrl || modifiers.command,
+                        alt: modifiers.alt,
+                        shift: modifiers.shift,
+                        key: name.to_string(),
+                    });
+                }
             }
         }
         None
@@ -3729,8 +3830,23 @@ pub fn is_builtin_shortcut(combo: &KeyComboSpec) -> bool {
     !combo.ctrl && !combo.alt && !combo.shift && matches!(combo.key.as_str(), "PageUp" | "PageDown")
 }
 
-fn is_fn_or_mod_combo(combo: &KeyComboSpec) -> bool {
-    combo.ctrl || combo.alt || (combo.key.starts_with('F') && combo.key.len() >= 2)
+fn is_function_key(key: &str) -> bool {
+    matches!(
+        key,
+        "F1" | "F2" | "F3" | "F4" | "F5" | "F6" | "F7" | "F8" | "F9" | "F10" | "F11" | "F12"
+    )
+}
+
+/// Requires `Ctrl`/`Alt` modifier combinations (or dedicated `F1`–`F12` function keys)
+/// so ordinary typing keys like `[` or letters never trigger StageHost accidentally.
+pub fn is_valid_keybind_combo(combo: &KeyComboSpec) -> bool {
+    !combo.key.is_empty() && (combo.ctrl || combo.alt || is_function_key(&combo.key))
+}
+
+fn is_text_edit_shortcut(combo: &KeyComboSpec) -> bool {
+    combo.ctrl
+        && !combo.alt
+        && matches!(combo.key.as_str(), "A" | "C" | "V" | "X" | "Z" | "Y")
 }
 
 fn is_first_path_newer_or_only(first: &Path, second: Option<&PathBuf>) -> bool {
@@ -4208,5 +4324,275 @@ mod tests {
         assert_eq!(app.active_config_display_name(), "rig_a");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_pressed_key_combo_ignores_os_key_repeat() {
+        let ctx = egui::Context::default();
+        let press_f1 = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::F1,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        // Initial press triggers the keybind.
+        ctx.begin_pass(press_f1());
+        let initial = capture_pressed_key_combo(&ctx);
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        assert_eq!(
+            initial,
+            Some(KeyComboSpec {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                key: "F1".to_string(),
+            })
+        );
+
+        // Held key repeating without release must be ignored (egui marks `repeat = true`).
+        ctx.begin_pass(press_f1());
+        let repeated = capture_pressed_key_combo(&ctx);
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        assert_eq!(repeated, None);
+
+        // After key release, the next press triggers once again.
+        ctx.begin_pass(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::F1,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        });
+        let released = capture_pressed_key_combo(&ctx);
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        assert_eq!(released, None);
+
+        ctx.begin_pass(press_f1());
+        let next_initial = capture_pressed_key_combo(&ctx);
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        assert_eq!(next_initial, initial);
+    }
+
+    #[test]
+    fn keybind_toggle_pushes_undo_checkpoint() {
+        let mut session = SessionConfig::default();
+        let rack_id = session.racks[0].id;
+        let slot_id = session.racks[0].slots[0].id;
+        session.racks[0].slots[0].enabled = false;
+        session.racks[0].slots[0].bypassed = false;
+
+        let mut app = StageHostApp::new_for_ui_test(session);
+        app.execute_key_binding_action(&KeyBindingAction::ToggleSlotEnabled { rack_id, slot_id });
+        assert!(app.session.racks[0].slots[0].enabled);
+
+        app.undo();
+        assert!(!app.session.racks[0].slots[0].enabled);
+
+        app.execute_key_binding_action(&KeyBindingAction::ToggleSlotBypass { rack_id, slot_id });
+        assert!(app.session.racks[0].slots[0].bypassed);
+
+        app.undo();
+        assert!(!app.session.racks[0].slots[0].bypassed);
+    }
+
+    #[test]
+    fn keybind_requires_ctrl_alt_combination_or_function_key() {
+        let bare_bracket = KeyComboSpec {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "[".to_string(),
+        };
+        let shift_bracket = KeyComboSpec {
+            ctrl: false,
+            alt: false,
+            shift: true,
+            key: "[".to_string(),
+        };
+        let ctrl_bracket = KeyComboSpec {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            key: "[".to_string(),
+        };
+        let alt_bracket = KeyComboSpec {
+            ctrl: false,
+            alt: true,
+            shift: false,
+            key: "[".to_string(),
+        };
+        let fn_key = KeyComboSpec {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "F8".to_string(),
+        };
+
+        assert!(!is_valid_keybind_combo(&bare_bracket));
+        assert!(!is_valid_keybind_combo(&shift_bracket));
+        assert!(is_valid_keybind_combo(&ctrl_bracket));
+        assert!(is_valid_keybind_combo(&alt_bracket));
+        assert!(is_valid_keybind_combo(&fn_key));
+
+        let mut session = SessionConfig::default();
+        session.racks[0].enabled = false;
+        let rack_id = session.racks[0].id;
+        session.key_bindings.push(KeyBindingConfig {
+            id: Uuid::new_v4(),
+            enabled: true,
+            combo: bare_bracket.clone(),
+            action: KeyBindingAction::ToggleRackEnabled { rack_id },
+        });
+
+        let mut app = StageHostApp::new_for_ui_test(session);
+        app.open_keybindings_for_rack(rack_id);
+        app.keybind_draft_action = KeybindDraftAction::ToggleRackEnabled;
+        app.keybind_draft_combo = bare_bracket;
+        assert!(!app.commit_keybind_draft());
+        assert_eq!(app.session.key_bindings.len(), 1);
+
+        app.keybind_draft_combo = ctrl_bracket;
+        assert!(app.commit_keybind_draft());
+        assert_eq!(app.session.key_bindings.len(), 2);
+        app.show_keybindings = false;
+        app.last_keybind_learn_finished = None;
+
+        // Legacy bare `[` binding must NOT trigger via shortcut dispatch, while `Ctrl+[` works.
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::OpenBracket,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        });
+        app.handle_global_shortcuts(&ctx);
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        assert!(!app.session.racks[0].enabled);
+
+        ctx.begin_pass(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::OpenBracket,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        });
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+
+        ctx.begin_pass(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::OpenBracket,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        });
+        app.handle_global_shortcuts(&ctx);
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        assert!(app.session.racks[0].enabled);
+    }
+
+    #[test]
+    fn text_edit_focus_blocks_text_shortcuts_even_when_main_viewport_unfocused() {
+        let mut session = SessionConfig::default();
+        session.racks[0].enabled = false;
+        let rack_id = session.racks[0].id;
+        session.key_bindings.push(KeyBindingConfig {
+            id: Uuid::new_v4(),
+            enabled: true,
+            combo: KeyComboSpec {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                key: "C".to_string(),
+            },
+            action: KeyBindingAction::ToggleRackEnabled { rack_id },
+        });
+        session.key_bindings.push(KeyBindingConfig {
+            id: Uuid::new_v4(),
+            enabled: true,
+            combo: KeyComboSpec {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                key: "[".to_string(),
+            },
+            action: KeyBindingAction::ToggleRackEnabled { rack_id },
+        });
+
+        let mut app = StageHostApp::new_for_ui_test(session);
+        let ctx = egui::Context::default();
+        let mut filter_text = String::new();
+
+        // Simulate typing inside a modal viewport where `i.focused` on main viewport is false
+        // while a TextEdit has egui focus.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                focused: false,
+                ..Default::default()
+            },
+            |ui| {
+                let resp = ui.text_edit_singleline(&mut filter_text);
+                resp.request_focus();
+            },
+        );
+        out.textures_delta.clear();
+
+        // Standard text-edit shortcut `Ctrl+C` must NOT trigger rack toggle while typing.
+        ctx.begin_pass(egui::RawInput {
+            focused: false,
+            events: vec![egui::Event::Key {
+                key: egui::Key::C,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        });
+        app.handle_global_shortcuts(&ctx);
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        assert!(!app.session.racks[0].enabled);
+
+        // Deliberate non-text combo `Ctrl+[` still toggles even if a TextEdit has focus.
+        ctx.begin_pass(egui::RawInput {
+            focused: true,
+            events: vec![egui::Event::Key {
+                key: egui::Key::OpenBracket,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        });
+        app.handle_global_shortcuts(&ctx);
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        assert!(app.session.racks[0].enabled);
     }
 }
