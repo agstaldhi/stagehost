@@ -1,6 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, CursorIcon, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
+};
 use session_core::{
     InputChannelMode, PluginKind, PluginSlotConfig, RackConfig, RackSendConfig, SidechainConfig,
     SidechainSourceKind,
@@ -15,24 +17,25 @@ use crate::panels::{
     open_options_window, KeybindTarget, LatencyDisplayCtx, SidechainDisplayCtx,
 };
 use crate::theme::{
-    self, ACCENT_AMBER, AUDIO_RED, AUDIO_RED_ACTIVE, AUDIO_YELLOW, BG_PANEL, BG_WELL,
-    BORDER_HAIRLINE, BORDER_SUBTLE, FL_CABLE_GREEN, FL_MINT_DIM, FL_MINT_GREEN, FL_SELECT_BORDER,
-    FL_SLOT_BG, FL_STRIP_BG, FL_STRIP_BG_ALT, FL_STRIP_PRESET_COLORS, FL_STRIP_WELL, TEXT_MUTED,
-    TEXT_ON_ACCENT, TEXT_PRIMARY, TEXT_SECONDARY,
+    self, ACCENT_AMBER, ACCENT_AMBER_DIM, AUDIO_RED, AUDIO_RED_ACTIVE, AUDIO_YELLOW, BG_PANEL,
+    BG_RACK_HEADER, BG_VOID, BG_WELL, BORDER_HAIRLINE, BORDER_SUBTLE, CABLE_ACTIVE, CableFlavor,
+    PATCHBAY_WELL, SIGNAL_MINT, SIGNAL_MINT_DIM, SLOT_SURFACE, STRIP_FOCUS_BORDER,
+    STRIP_PRESET_COLORS, STRIP_SURFACE, STRIP_SURFACE_ALT, TEXT_MUTED, TEXT_ON_ACCENT,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
-// Identical dimensions for IN, Master (M), and all Rack strips.
-const STRIP_WIDTH: f32 = 56.0;
-const RULER_WIDTH: f32 = 24.0;
-const CABLE_GUTTER_HEIGHT: f32 = 34.0;
+// Identical sculpted module dimensions for IN, Master (MST), and all Rack strips.
+const STRIP_WIDTH: f32 = 64.0;
+const RULER_WIDTH: f32 = 26.0;
+const CABLE_GUTTER_HEIGHT: f32 = 46.0;
 
-// Shared vertical row heights so IN, M, and Rack 1..N align pixel-for-pixel.
-const ROW_HDR_H: f32 = 18.0;
-const ROW_LED_H: f32 = 16.0;
-const ROW_CTRL_H: f32 = 18.0;
-const ROW_DB_H: f32 = 15.0;
-const ROW_STATUS_H: f32 = 14.0;
-const ROW_SOCKET_H: f32 = 26.0;
+// Shared vertical row heights so IN, MST, and Rack 1..N align pixel-for-pixel.
+const ROW_HDR_H: f32 = 22.0;
+const ROW_LED_H: f32 = 17.0;
+const ROW_CTRL_H: f32 = 20.0;
+const ROW_DB_H: f32 = 16.0;
+const ROW_STATUS_H: f32 = 15.0;
+const ROW_SOCKET_H: f32 = 28.0;
 
 #[derive(Default)]
 struct StripMutations {
@@ -104,20 +107,22 @@ pub fn draw_center_mixer_strips(app: &mut StageHostApp, ui: &mut egui::Ui) {
     }
 
     let total_avail_h = ui.available_height().max(320.0);
-    let strip_h = (total_avail_h - CABLE_GUTTER_HEIGHT - 8.0).max(260.0);
-    let meter_zone_h = (strip_h * 0.25).clamp(84.0, 128.0);
+    let strip_h = (total_avail_h - CABLE_GUTTER_HEIGHT - 8.0).max(268.0);
+    let meter_zone_h = (strip_h * 0.25).clamp(86.0, 132.0);
     let fixed_rows_h =
-        ROW_HDR_H + meter_zone_h + ROW_LED_H + ROW_CTRL_H + ROW_DB_H + ROW_STATUS_H + ROW_SOCKET_H + 30.0;
+        ROW_HDR_H + meter_zone_h + ROW_LED_H + ROW_CTRL_H + ROW_DB_H + ROW_STATUS_H + ROW_SOCKET_H + 34.0;
     let fader_h = (strip_h - fixed_rows_h).max(96.0);
 
     let mut muts = StripMutations::default();
     let mut master_jack_pos: Option<Pos2> = None;
-    let mut rack_jack_positions: Vec<(Uuid, Pos2, Rect)> = Vec::new();
+    let mut rack_jack_positions: Vec<(Uuid, Pos2, Rect)> =
+        Vec::with_capacity(app.session.racks.len());
     let mut hovered_target: Option<Option<Uuid>> = None; // Some(None) = Master, Some(Some(id)) = Rack
     let mut hovered_rack_drop_idx: Option<usize> = None;
 
     let selected_sends: Vec<RackSendConfig> = selected_id
         .and_then(|sid| app.session.racks.iter().find(|r| r.id == sid))
+        .filter(|r| !r.sends.is_empty())
         .map(|r| r.sends.clone())
         .unwrap_or_default();
     let selected_to_master = selected_id
@@ -131,25 +136,25 @@ pub fn draw_center_mixer_strips(app: &mut StageHostApp, ui: &mut egui::Ui) {
 
     let outer_rect = ui.available_rect_before_wrap();
     let cable_clip_rect = Rect::from_min_max(
-        egui::pos2(outer_rect.min.x + RULER_WIDTH + STRIP_WIDTH + 2.0, outer_rect.min.y),
+        egui::pos2(outer_rect.min.x + RULER_WIDTH + STRIP_WIDTH + 3.0, outer_rect.min.y),
         outer_rect.max,
     );
 
     let mut rename_anchor: Option<Pos2> = None;
 
     ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().item_spacing.x = 3.0;
 
         // 1) Left dB Scale Ruler aligned with the meter zone.
         ui.vertical(|ui| {
-            ui.add_space(ROW_HDR_H + 5.0);
+            ui.add_space(ROW_HDR_H + 7.0);
             theme::draw_db_scale_ruler(ui, RULER_WIDTH, meter_zone_h);
         });
 
         // 2) Live Input Strip (IN) - identical width & height to Rack strips.
         draw_input_mixer_strip(app, strip_h, meter_zone_h, fader_h, &mut muts, ui);
 
-        // 3) Master Strip (M) - identical width & height to Rack strips.
+        // 3) Master Strip (MST) - identical width & height to Rack strips.
         let (m_jack, m_hovered) = draw_master_mixer_strip(
             app,
             selected_id,
@@ -165,17 +170,17 @@ pub fn draw_center_mixer_strips(app: &mut StageHostApp, ui: &mut egui::Ui) {
             hovered_target = Some(None);
         }
 
-        // Divider bar between Master and Rack Inserts.
-        let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(3.0, strip_h), Sense::hover());
-        ui.painter().rect_filled(sep_rect, 0.0, Color32::from_rgb(16, 18, 21));
+        // Machined divider rail between Master and Rack Channels.
+        let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(4.0, strip_h), Sense::hover());
+        ui.painter().rect_filled(sep_rect, 2.0, BG_VOID);
 
         // 4) Scrollable Rack Strips (1..N) + Empty Area Right-Click Target.
         egui::ScrollArea::horizontal()
-            .id_salt("fl_mixer_strips_scroll")
+            .id_salt("studio_mixer_strips_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().item_spacing.x = 3.0;
                     let rack_count = app.session.racks.len();
                     let sr = if app.telemetry.sample_rate > 0 {
                         app.telemetry.sample_rate
@@ -184,33 +189,17 @@ pub fn draw_center_mixer_strips(app: &mut StageHostApp, ui: &mut egui::Ui) {
                     };
                     let audio_running = app.audio_engine.is_running();
 
-                    // Pre-gather sidechain capability info per rack without borrowing racks mutably twice.
-                    let rack_sc_slots: Vec<Vec<(Uuid, String, Option<SidechainConfig>)>> = app
-                        .session
-                        .racks
-                        .iter()
-                        .map(|r| {
-                            r.slots
+                    // Only allocate rack name list on frames where >= 2 strips are multi-selected (used in group menu).
+                    let multi_rack_names: Vec<(Uuid, String)> =
+                        if app.selected_rack_ids.len() > 1 {
+                            app.session
+                                .racks
                                 .iter()
-                                .filter(|s| {
-                                    StageHostApp::resolve_slot_sidechain_support(
-                                        &app.slot_sidechain_caps,
-                                        &app.scanned_plugins,
-                                        s,
-                                    ) != Some(false)
-                                })
-                                .map(|s| (s.id, s.name.clone(), s.sidechain.clone()))
+                                .map(|r| (r.id, r.name.clone()))
                                 .collect()
-                        })
-                        .collect();
-
-                    let all_rack_names: Vec<(Uuid, String)> = app
-                        .session
-                        .racks
-                        .iter()
-                        .map(|r| (r.id, r.name.clone()))
-                        .collect();
-                    let selected_ids_snapshot = app.selected_rack_ids.clone();
+                        } else {
+                            Vec::new()
+                        };
 
                     for r_idx in 0..rack_count {
                         let rack_id = app.session.racks[r_idx].id;
@@ -230,9 +219,9 @@ pub fn draw_center_mixer_strips(app: &mut StageHostApp, ui: &mut egui::Ui) {
                         };
 
                         let is_selected = selected_id == Some(rack_id);
-                        let is_multi_selected = selected_ids_snapshot.contains(&rack_id);
+                        let is_multi_selected = app.selected_rack_ids.contains(&rack_id);
                         let send_from_selected = if !is_selected {
-                            selected_sends.iter().find(|s| s.target_rack_id == rack_id).cloned()
+                            selected_sends.iter().find(|s| s.target_rack_id == rack_id)
                         } else {
                             None
                         };
@@ -240,9 +229,6 @@ pub fn draw_center_mixer_strips(app: &mut StageHostApp, ui: &mut egui::Ui) {
                             selected_sc_targets
                                 .iter()
                                 .find(|(tid, _, _, _, _)| *tid == rack_id)
-                                .map(|(_, slot_id, slot_name, gain_db, pre_fader)| {
-                                    (*slot_id, slot_name.clone(), *gain_db, *pre_fader)
-                                })
                         } else {
                             None
                         };
@@ -258,12 +244,13 @@ pub fn draw_center_mixer_strips(app: &mut StageHostApp, ui: &mut egui::Ui) {
                                     rack_count,
                                     is_selected,
                                     is_multi_selected,
-                                    &selected_ids_snapshot,
-                                    &all_rack_names,
+                                    &app.selected_rack_ids,
+                                    &multi_rack_names,
                                     selected_id,
-                                    send_from_selected.as_ref(),
-                                    sc_from_selected.as_ref(),
-                                    &rack_sc_slots[r_idx],
+                                    send_from_selected,
+                                    sc_from_selected,
+                                    &app.slot_sidechain_caps,
+                                    &app.scanned_plugins,
                                     &mut edited_send_level,
                                     &mut edited_sc_gain,
                                     meters,
@@ -356,7 +343,7 @@ pub fn draw_center_mixer_strips(app: &mut StageHostApp, ui: &mut egui::Ui) {
             };
             ui.painter().line_segment(
                 [egui::pos2(line_x, target_rect.min.y), egui::pos2(line_x, target_rect.max.y)],
-                Stroke::new(3.0, FL_MINT_GREEN),
+                Stroke::new(3.0, SIGNAL_MINT),
             );
         }
         if ui.input(|i| i.pointer.any_released()) {
@@ -367,16 +354,43 @@ pub fn draw_center_mixer_strips(app: &mut StageHostApp, ui: &mut egui::Ui) {
         app.rack_drag_source = None;
     }
 
-    // Reserve the routing cable gutter directly beneath the strips (also right-clickable!)
+    ui.add_space(3.0);
+    // Recessed TRS Patchbay Cable Trough beneath all channel strips.
     let (gutter_rect, gutter_resp) = ui.allocate_exact_size(
         Vec2::new(ui.available_width().max(200.0), CABLE_GUTTER_HEIGHT),
         Sense::click(),
     );
-    ui.painter().rect_filled(gutter_rect, 0.0, FL_STRIP_WELL);
-    ui.painter().line_segment(
-        [gutter_rect.min, egui::pos2(gutter_rect.max.x, gutter_rect.min.y)],
+    ui.painter().rect_filled(gutter_rect, 6.0, PATCHBAY_WELL);
+    ui.painter().rect_stroke(
+        gutter_rect,
+        6.0,
         Stroke::new(1.0, BORDER_SUBTLE),
+        StrokeKind::Inside,
     );
+    // Subtle vertical patchbay alignment ticks beneath strip jack centers.
+    if let Some(m_pos) = master_jack_pos {
+        let tick_x = m_pos.x;
+        if tick_x >= gutter_rect.min.x && tick_x <= gutter_rect.max.x {
+            ui.painter().line_segment(
+                [
+                    egui::pos2(tick_x, gutter_rect.min.y + 3.0),
+                    egui::pos2(tick_x, gutter_rect.min.y + 8.0),
+                ],
+                Stroke::new(1.0, BORDER_SUBTLE),
+            );
+        }
+    }
+    for &(_, j_pos, _) in &rack_jack_positions {
+        if j_pos.x >= cable_clip_rect.min.x && j_pos.x <= gutter_rect.max.x - 4.0 {
+            ui.painter().line_segment(
+                [
+                    egui::pos2(j_pos.x, gutter_rect.min.y + 3.0),
+                    egui::pos2(j_pos.x, gutter_rect.min.y + 8.0),
+                ],
+                Stroke::new(1.0, BORDER_SUBTLE),
+            );
+        }
+    }
     if gutter_resp.clicked() {
         muts.deselect_all = true;
     }
@@ -455,78 +469,109 @@ fn collect_outgoing_sidechains(
 }
 
 fn draw_mixer_toolbar(app: &mut StageHostApp, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!("MIXER ({})", app.session.racks.len()))
-                .strong()
-                .size(13.5)
-                .color(TEXT_PRIMARY),
-        );
-        ui.separator();
-        ui.add(
-            egui::TextEdit::singleline(&mut app.new_rack_name)
-                .hint_text("New rack name...")
-                .desired_width(145.0),
-        );
-        if ui.button("+ Add Rack").clicked() {
-            app.push_undo_checkpoint();
-            let name = if app.new_rack_name.trim().is_empty() {
-                format!("Insert {}", app.session.racks.len() + 1)
-            } else {
-                app.new_rack_name.trim().to_string()
-            };
-            let rack = RackConfig::new(name.clone());
-            let new_id = rack.id;
-            app.add_rack_incremental(rack);
-            app.selected_rack_id = Some(new_id);
-            app.selected_rack_ids = vec![new_id];
-            app.new_rack_name.clear();
-            app.mark_autosave_dirty();
-            app.set_status(format!("Added rack '{name}'"), false);
-        }
-        if (!app.expanded_param_slots.is_empty() || !app.expanded_sidechain_slots.is_empty())
-            && ui.button("Collapse Drawers").clicked()
-        {
-            app.expanded_param_slots.clear();
-            app.expanded_sidechain_slots.clear();
-        }
-        if app.selected_rack_ids.len() > 1 {
-            ui.label(
-                RichText::new(format!("{} Selected", app.selected_rack_ids.len()))
-                    .small()
-                    .strong()
-                    .color(ACCENT_AMBER),
-            );
-        }
+    egui::Frame::new()
+        .fill(BG_PANEL)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("CONSOLE MIXER")
+                        .strong()
+                        .size(12.5)
+                        .color(TEXT_PRIMARY),
+                );
+                egui::Frame::new()
+                    .fill(BG_VOID)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(egui::Margin::symmetric(5, 1))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("{} CH", app.session.racks.len()))
+                                .size(10.0)
+                                .monospace()
+                                .color(SIGNAL_MINT),
+                        );
+                    });
+                ui.separator();
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.new_rack_name)
+                        .hint_text("Channel / Bus name...")
+                        .desired_width(142.0),
+                );
+                let add_btn = egui::Button::new(
+                    RichText::new("+ Add Strip").strong().color(TEXT_PRIMARY),
+                );
+                if ui.add(add_btn).clicked() {
+                    app.push_undo_checkpoint();
+                    let name = if app.new_rack_name.trim().is_empty() {
+                        format!("Insert {}", app.session.racks.len() + 1)
+                    } else {
+                        app.new_rack_name.trim().to_string()
+                    };
+                    let rack = RackConfig::new(name.clone());
+                    let new_id = rack.id;
+                    app.add_rack_incremental(rack);
+                    app.selected_rack_id = Some(new_id);
+                    app.selected_rack_ids = vec![new_id];
+                    app.new_rack_name.clear();
+                    app.mark_autosave_dirty();
+                    app.set_status(format!("Added rack '{name}'"), false);
+                }
+                if (!app.expanded_param_slots.is_empty()
+                    || !app.expanded_sidechain_slots.is_empty())
+                    && ui.button("Collapse Drawers").clicked()
+                {
+                    app.expanded_param_slots.clear();
+                    app.expanded_sidechain_slots.clear();
+                }
+                if app.selected_rack_ids.len() > 1 {
+                    egui::Frame::new()
+                        .fill(ACCENT_AMBER_DIM)
+                        .stroke(Stroke::new(1.0, ACCENT_AMBER))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(6, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("{} SELECTED", app.selected_rack_ids.len()))
+                                    .size(9.5)
+                                    .monospace()
+                                    .strong()
+                                    .color(ACCENT_AMBER),
+                            );
+                        });
+                }
 
-        let rem_w = ui.available_width();
-        if rem_w > 110.0 {
-            ui.allocate_ui_with_layout(
-                Vec2::new(rem_w, 20.0),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "Ctrl+Click: Multi-select • Drag header: Reorder • Right-click: Menu",
-                            )
-                            .small()
-                            .color(TEXT_MUTED),
-                        )
-                        .truncate(),
+                let rem_w = ui.available_width();
+                if rem_w > 140.0 {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(rem_w, 20.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Ctrl+Click: Multi-select | Drag header: Reorder | Drag jack: Patch Bus",
+                                    )
+                                    .small()
+                                    .color(TEXT_MUTED),
+                                )
+                                .truncate(),
+                            );
+                        },
                     );
-                },
-            );
-        }
-    });
+                }
+            });
+        });
 }
 
 fn draw_empty_mixer_placeholder(app: &mut StageHostApp, ui: &mut egui::Ui) {
     let mut muts = StripMutations::default();
     let avail = ui.available_size();
     let (bg_rect, bg_resp) = ui.allocate_exact_size(avail.max(Vec2::new(200.0, 200.0)), Sense::click());
-    ui.painter().rect_filled(bg_rect, 2.0, BG_WELL);
-    ui.painter().rect_stroke(bg_rect, 2.0, Stroke::new(1.0, BORDER_HAIRLINE), StrokeKind::Inside);
+    theme::paint_module_card(ui.painter(), bg_rect, 8.0, BG_WELL, BORDER_HAIRLINE);
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(bg_rect.shrink(16.0)), |ui| {
         ui.label(RichText::new("No racks in this session.").strong().color(TEXT_PRIMARY));
@@ -596,42 +641,50 @@ fn draw_input_mixer_strip(
     ui: &mut egui::Ui,
 ) {
     let frame_resp = egui::Frame::new()
-        .fill(FL_STRIP_BG_ALT)
+        .fill(STRIP_SURFACE_ALT)
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .inner_margin(egui::Margin::symmetric(3, 3))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(4, 4))
         .show(ui, |ui| {
-            let inner_w = STRIP_WIDTH - 6.0;
-            let inner_h = strip_h - 6.0;
+            let inner_w = STRIP_WIDTH - 8.0;
+            let inner_h = strip_h - 8.0;
             ui.set_min_size(Vec2::new(inner_w, inner_h));
             ui.set_max_size(Vec2::new(inner_w, inner_h));
             ui.vertical_centered(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
 
-                // 1. Header "IN"
+                // 1. Header "IN" with top emerald jewel bar
                 let hdr_rect = ui
-                    .allocate_exact_size(Vec2::new(STRIP_WIDTH - 8.0, ROW_HDR_H), Sense::hover())
+                    .allocate_exact_size(Vec2::new(STRIP_WIDTH - 10.0, ROW_HDR_H), Sense::hover())
                     .0;
-                ui.painter().rect_filled(hdr_rect, 1.0, Color32::from_rgb(30, 56, 62));
-                ui.painter().text(
-                    hdr_rect.center(),
-                    egui::Align2::CENTER_CENTER,
+                paint_strip_header_cap(
+                    ui.painter(),
+                    hdr_rect,
+                    Some(SIGNAL_MINT),
+                    SIGNAL_MINT_DIM,
+                    None,
                     "IN",
-                    egui::FontId::monospace(10.0),
-                    FL_MINT_GREEN,
+                    SIGNAL_MINT,
                 );
 
-                // 2. Rotated Name + Vertical Meter
+                // 2. Rotated Name + Vertical LED Bargraph Meter
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     let name_rect = ui
-                        .allocate_exact_size(Vec2::new(22.0, meter_zone_h), Sense::hover())
+                        .allocate_exact_size(Vec2::new(24.0, meter_zone_h), Sense::hover())
                         .0;
-                    theme::draw_rotated_vertical_text(ui, name_rect, "Live In", TEXT_SECONDARY, 11.0);
+                    theme::draw_rotated_vertical_text(
+                        ui,
+                        name_rect,
+                        "Live In",
+                        TEXT_SECONDARY,
+                        11.5,
+                    );
                     theme::draw_vertical_stereo_meter(
                         ui,
                         app.telemetry.input_peak_l,
                         app.telemetry.input_peak_r,
-                        22.0,
+                        25.0,
                         meter_zone_h,
                     );
                 });
@@ -646,7 +699,7 @@ fn draw_input_mixer_strip(
                         "Input MUTED (click to enable)"
                     },
                 );
-                if led_resp.clicked() {
+                if led_resp.clicked() || led_resp.changed() {
                     app.input_enabled = !app.input_enabled;
                     app.sync_input_config_to_engine();
                     app.save_preferences();
@@ -661,15 +714,20 @@ fn draw_input_mixer_strip(
                 }
 
                 // 4. Input mode button (identical height ROW_CTRL_H)
-                ui.allocate_ui(Vec2::new(48.0, ROW_CTRL_H), |ui| {
+                ui.allocate_ui(Vec2::new(52.0, ROW_CTRL_H), |ui| {
                     ui.spacing_mut().button_padding = Vec2::new(2.0, 1.0);
-                    if ui
-                        .add_sized(
-                            [48.0, ROW_CTRL_H],
-                            egui::Button::new(
-                                RichText::new(input_mode_label(app.input_mode)).size(10.0),
-                            ),
-                        )
+                    let resp = ui.add_sized(
+                        [52.0, ROW_CTRL_H],
+                        egui::Button::new(
+                            RichText::new(input_mode_label(app.input_mode))
+                                .size(9.5)
+                                .monospace(),
+                        ),
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp
                         .on_hover_text("Cycle input channel mode: ST, L->ST, R->ST, SUM")
                         .clicked()
                     {
@@ -685,7 +743,7 @@ fn draw_input_mixer_strip(
                     &mut app.input_gain_db,
                     -36.0..=24.0,
                     0.0,
-                    40.0,
+                    46.0,
                     fader_h,
                     false,
                     None,
@@ -703,30 +761,26 @@ fn draw_input_mixer_strip(
                     app.save_preferences();
                 }
 
-                // 6. dB Readout
-                ui.allocate_ui(Vec2::new(46.0, ROW_DB_H), |ui| {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new(format!("{:+.1}", app.input_gain_db))
-                                .size(9.5)
-                                .monospace()
-                                .color(TEXT_MUTED),
-                        );
-                    });
-                });
+                // 6. Recessed dB Readout capsule
+                draw_strip_db_capsule(ui, app.input_gain_db, false);
 
                 // 7. Status row spacer
-                ui.allocate_exact_size(Vec2::new(46.0, ROW_STATUS_H), Sense::hover());
+                ui.allocate_exact_size(Vec2::new(52.0, ROW_STATUS_H), Sense::hover());
 
-                // 8. Bottom socket spacer (identical ROW_SOCKET_H)
+                // 8. Bottom socket label (identical ROW_SOCKET_H)
                 let (bot_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(36.0, ROW_SOCKET_H), Sense::hover());
+                    ui.allocate_exact_size(Vec2::new(44.0, ROW_SOCKET_H), Sense::hover());
+                ui.painter().rect_filled(
+                    Rect::from_center_size(bot_rect.center(), Vec2::new(36.0, 18.0)),
+                    4.0,
+                    BG_VOID,
+                );
                 ui.painter().text(
                     bot_rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    if app.input_enabled { "MIC" } else { "OFF" },
+                    if app.input_enabled { "ADC" } else { "OFF" },
                     egui::FontId::monospace(8.5),
-                    TEXT_MUTED,
+                    if app.input_enabled { SIGNAL_MINT } else { TEXT_MUTED },
                 );
             });
         });
@@ -789,42 +843,44 @@ fn draw_master_mixer_strip(
     let mut jack_hovered = false;
 
     let frame_resp = egui::Frame::new()
-        .fill(FL_STRIP_BG)
+        .fill(STRIP_SURFACE)
         .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
-        .inner_margin(egui::Margin::symmetric(3, 3))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(4, 4))
         .show(ui, |ui| {
-            let inner_w = STRIP_WIDTH - 6.0;
-            let inner_h = strip_h - 6.0;
+            let inner_w = STRIP_WIDTH - 8.0;
+            let inner_h = strip_h - 8.0;
             ui.set_min_size(Vec2::new(inner_w, inner_h));
             ui.set_max_size(Vec2::new(inner_w, inner_h));
             ui.vertical_centered(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
 
-                // 1. Header "M"
+                // 1. Header "MST" with top amber-gold jewel bar
                 let hdr_rect = ui
-                    .allocate_exact_size(Vec2::new(STRIP_WIDTH - 8.0, ROW_HDR_H), Sense::hover())
+                    .allocate_exact_size(Vec2::new(STRIP_WIDTH - 10.0, ROW_HDR_H), Sense::hover())
                     .0;
-                ui.painter().rect_filled(hdr_rect, 1.0, Color32::from_rgb(52, 56, 64));
-                ui.painter().text(
-                    hdr_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "M",
-                    egui::FontId::monospace(10.5),
+                paint_strip_header_cap(
+                    ui.painter(),
+                    hdr_rect,
+                    Some(ACCENT_AMBER),
+                    BG_RACK_HEADER,
+                    None,
+                    "MST",
                     TEXT_PRIMARY,
                 );
 
                 // 2. Rotated "Master" + Vertical Peak Meter
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     let name_rect = ui
-                        .allocate_exact_size(Vec2::new(22.0, meter_zone_h), Sense::hover())
+                        .allocate_exact_size(Vec2::new(24.0, meter_zone_h), Sense::hover())
                         .0;
-                    theme::draw_rotated_vertical_text(ui, name_rect, "Master", TEXT_PRIMARY, 11.5);
+                    theme::draw_rotated_vertical_text(ui, name_rect, "Master", TEXT_PRIMARY, 12.0);
                     theme::draw_vertical_stereo_meter(
                         ui,
                         app.telemetry.master_peak_l,
                         app.telemetry.master_peak_r,
-                        22.0,
+                        25.0,
                         meter_zone_h,
                     );
                 });
@@ -840,21 +896,21 @@ fn draw_master_mixer_strip(
                         "Master Monitor MUTED (click to unmute)"
                     },
                 );
-                if led_resp.clicked() {
+                if led_resp.clicked() || led_resp.changed() {
                     app.set_output_muted(!app.output_muted);
                 }
 
-                // 4. 0 dB reset pill (identical height ROW_CTRL_H)
-                ui.allocate_ui(Vec2::new(48.0, ROW_CTRL_H), |ui| {
+                // 4. 0 dB unity reset switch (identical height ROW_CTRL_H)
+                ui.allocate_ui(Vec2::new(52.0, ROW_CTRL_H), |ui| {
                     ui.spacing_mut().button_padding = Vec2::new(2.0, 1.0);
-                    if ui
-                        .add_sized(
-                            [48.0, ROW_CTRL_H],
-                            egui::Button::new(RichText::new("0 dB").size(10.0)),
-                        )
-                        .on_hover_text("Reset Master Fader to 0.0 dB")
-                        .clicked()
-                    {
+                    let resp = ui.add_sized(
+                        [52.0, ROW_CTRL_H],
+                        egui::Button::new(RichText::new("0 dB").size(9.5).monospace()),
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp.on_hover_text("Reset Master Fader to 0.0 dB").clicked() {
                         app.session.master_gain_db = 0.0;
                         app.sync_master_gain_to_engine();
                     }
@@ -867,7 +923,7 @@ fn draw_master_mixer_strip(
                     &mut app.session.master_gain_db,
                     -48.0..=12.0,
                     0.0,
-                    40.0,
+                    46.0,
                     fader_h,
                     false,
                     None,
@@ -883,24 +939,25 @@ fn draw_master_mixer_strip(
                     app.sync_master_gain_to_engine();
                 }
 
-                // 6. dB Readout
-                ui.allocate_ui(Vec2::new(46.0, ROW_DB_H), |ui| {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new(format!("{:+.1}", app.session.master_gain_db))
-                                .size(9.5)
-                                .monospace()
-                                .color(TEXT_MUTED),
-                        );
-                    });
-                });
+                // 6. Recessed dB Readout capsule
+                draw_strip_db_capsule(ui, app.session.master_gain_db, false);
 
                 // 7. Status row spacer
-                ui.allocate_exact_size(Vec2::new(46.0, ROW_STATUS_H), Sense::hover());
+                ui.allocate_exact_size(Vec2::new(52.0, ROW_STATUS_H), Sense::hover());
 
-                // 8. Master Bottom Routing Socket (receives green cable from selected rack!)
+                // 8. Master Bottom TRS Routing Jack (receives audio cable from selected rack)
                 let (sock_rect, sock_resp) =
-                    ui.allocate_exact_size(Vec2::new(36.0, ROW_SOCKET_H), Sense::click());
+                    ui.allocate_exact_size(Vec2::new(44.0, ROW_SOCKET_H), Sense::click());
+                if sock_resp.hovered() && selected_rack_id.is_some() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if sock_resp.has_focus() {
+                    theme::paint_focus_ring(ui.painter(), sock_rect, 6.0);
+                }
+                let kb_toggle = sock_resp.has_focus()
+                    && ui.input(|i| {
+                        i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)
+                    });
                 jack_pos = sock_rect.center();
                 jack_hovered = sock_resp.hovered();
                 let is_dragging_cable = app.cable_drag_source.is_some();
@@ -912,14 +969,14 @@ fn draw_master_mixer_strip(
                     sock_resp.hovered() && (is_dragging_cable || selected_rack_id.is_some()),
                     true,
                 );
-                if sock_resp
+                let clicked = sock_resp
                     .on_hover_text(if selected_to_master {
-                        "Connected to Master (click to unroute selected rack from Master)"
+                        "Patched to Master Out (click to unpatch selected strip from Master)"
                     } else {
-                        "Click or drop green cable here to route selected rack to Master"
+                        "Click or drop patch cable here to route selected strip to Master Out"
                     })
-                    .clicked()
-                {
+                    .clicked();
+                if clicked || kb_toggle {
                     if let Some(sid) = selected_rack_id {
                         muts.toggle_master_route = Some(sid);
                     }
@@ -972,8 +1029,9 @@ fn draw_single_rack_strip(
     all_rack_names: &[(Uuid, String)],
     selected_rack_id: Option<Uuid>,
     send_from_selected: Option<&RackSendConfig>,
-    sc_from_selected: Option<&(Uuid, String, f32, bool)>,
-    target_sc_slots: &[(Uuid, String, Option<SidechainConfig>)],
+    sc_from_selected: Option<&(Uuid, Uuid, String, f32, bool)>,
+    slot_sidechain_caps: &HashMap<Uuid, bool>,
+    scanned_plugins: &[plugin_host::PluginDescriptor],
     edited_send_level: &mut Option<(f32, bool)>,
     edited_sc_gain: &mut Option<(Uuid, f32)>,
     meters: (f32, f32),
@@ -989,70 +1047,84 @@ fn draw_single_rack_strip(
     ui: &mut egui::Ui,
 ) -> RackStripResult {
     let base_bg = if rack_index.is_multiple_of(2) {
-        FL_STRIP_BG
+        STRIP_SURFACE
     } else {
-        FL_STRIP_BG_ALT
+        STRIP_SURFACE_ALT
     };
     let highlighted = is_selected || is_multi_selected;
-    let strip_bg = theme::blend_strip_tint(base_bg, rack.color, if highlighted { 0.36 } else { 0.25 });
+    // Contrast-clamped body tint (<= 12%) keeps WCAG AA >= 4.6:1 while top 4px jewel cap carries full hue.
+    let strip_bg =
+        theme::blend_strip_tint(base_bg, rack.color, if highlighted { 0.12 } else { 0.06 });
     let header_bg = theme::blend_strip_tint(
-        Color32::from_rgb(48, 52, 58),
+        BG_RACK_HEADER,
         rack.color,
-        if highlighted { 0.60 } else { 0.42 },
+        if highlighted { 0.13 } else { 0.08 },
     );
+    let jewel_cap = rack
+        .color
+        .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+        .or(if is_selected {
+            Some(SIGNAL_MINT)
+        } else {
+            None
+        });
 
     let mut jack_pos = Pos2::ZERO;
     let mut hovered_jack = false;
     let rack_id = rack.id;
-    let mut child_rclick_responses: Vec<egui::Response> = Vec::new();
+    let mut child_rclick_responses: Vec<egui::Response> = Vec::with_capacity(4);
     let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
 
-    // Always use 1.0px frame stroke so outer dimensions match IN and M identically;
-    // selected highlight is drawn inside via StrokeKind::Inside.
+    // Identical 1.0px outer frame stroke & 4px inner margin across IN, MST, and Rack 1..N.
     let frame_resp = egui::Frame::new()
         .fill(strip_bg)
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .inner_margin(egui::Margin::symmetric(3, 3))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(4, 4))
         .show(ui, |ui| {
-            let inner_w = STRIP_WIDTH - 6.0;
-            let inner_h = strip_h - 6.0;
+            let inner_w = STRIP_WIDTH - 8.0;
+            let inner_h = strip_h - 8.0;
             ui.set_min_size(Vec2::new(inner_w, inner_h));
             ui.set_max_size(Vec2::new(inner_w, inner_h));
             ui.vertical_centered(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
 
-                // 1. Track Index Header (Ctrl+Click to multi-select, drag left/right to reorder)
+                // 1. Track Index Header with 4px top jewel color cap
                 let (hdr_rect, hdr_resp) = ui.allocate_exact_size(
-                    Vec2::new(STRIP_WIDTH - 8.0, ROW_HDR_H),
+                    Vec2::new(STRIP_WIDTH - 10.0, ROW_HDR_H),
                     Sense::click_and_drag(),
                 );
-                ui.painter().rect_filled(hdr_rect, 1.0, header_bg);
-                if is_selected {
-                    ui.painter().rect_stroke(
-                        hdr_rect,
-                        1.0,
-                        Stroke::new(1.0, FL_SELECT_BORDER),
-                        StrokeKind::Inside,
-                    );
-                } else if is_multi_selected {
-                    ui.painter().rect_stroke(
-                        hdr_rect,
-                        1.0,
-                        Stroke::new(1.0, ACCENT_AMBER),
-                        StrokeKind::Inside,
-                    );
+                if hdr_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
-                ui.painter().text(
-                    hdr_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    format!("{}", rack_index + 1),
-                    egui::FontId::monospace(10.0),
+                let hdr_outline = if is_selected {
+                    Some(STRIP_FOCUS_BORDER)
+                } else if is_multi_selected {
+                    Some(ACCENT_AMBER)
+                } else {
+                    None
+                };
+                let idx_label = format!("{:02}", rack_index + 1);
+                paint_strip_header_cap(
+                    ui.painter(),
+                    hdr_rect,
+                    jewel_cap,
+                    header_bg,
+                    hdr_outline,
+                    &idx_label,
                     if highlighted { TEXT_PRIMARY } else { TEXT_SECONDARY },
                 );
+                if hdr_resp.has_focus() {
+                    theme::paint_focus_ring(ui.painter(), hdr_rect, 4.0);
+                }
                 if hdr_resp.drag_started() {
                     *rack_drag_source = Some(rack_id);
                 }
-                if hdr_resp.clicked() {
+                let kb_select = hdr_resp.has_focus()
+                    && ui.input(|i| {
+                        i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)
+                    });
+                if hdr_resp.clicked() || kb_select {
                     if ctrl_held {
                         muts.toggle_multi_select = Some(rack_id);
                     } else {
@@ -1060,15 +1132,18 @@ fn draw_single_rack_strip(
                     }
                 }
                 let hdr_resp = hdr_resp.on_hover_text(
-                    "Click: Select • Ctrl+Click: Multi-select • Drag: Reorder • Right-click: Menu",
+                    "Click: Select | Ctrl+Click: Multi-select | Drag: Reorder | Right-click: Menu",
                 );
                 child_rclick_responses.push(hdr_resp);
 
-                // 2. Vertical Rack Name + Vertical Stereo Meter
+                // 2. Vertical Scribble-Strip Name + 3-Band Segmented Stereo LED Meter
                 let (zone_rect, zone_resp) = ui.allocate_exact_size(
-                    Vec2::new(STRIP_WIDTH - 8.0, meter_zone_h),
+                    Vec2::new(STRIP_WIDTH - 10.0, meter_zone_h),
                     Sense::click_and_drag(),
                 );
+                if zone_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
                 if zone_resp.drag_started() {
                     *rack_drag_source = Some(rack_id);
                 }
@@ -1082,39 +1157,32 @@ fn draw_single_rack_strip(
                 if is_selected {
                     ui.painter().rect_stroke(
                         zone_rect,
-                        1.0,
-                        Stroke::new(1.0, FL_MINT_GREEN),
-                        StrokeKind::Inside,
-                    );
-                } else if is_multi_selected {
-                    ui.painter().rect_stroke(
-                        zone_rect,
-                        1.0,
-                        Stroke::new(1.0, ACCENT_AMBER),
+                        3.0,
+                        Stroke::new(1.0, SIGNAL_MINT_DIM),
                         StrokeKind::Inside,
                     );
                 }
                 let name_rect = Rect::from_min_max(
                     zone_rect.min,
-                    egui::pos2(zone_rect.min.x + 22.0, zone_rect.max.y),
+                    egui::pos2(zone_rect.min.x + 24.0, zone_rect.max.y),
                 );
                 let name_color = if is_selected {
-                    FL_MINT_GREEN
+                    SIGNAL_MINT
                 } else if rack.enabled && !rack.muted {
                     TEXT_PRIMARY
                 } else {
                     TEXT_MUTED
                 };
-                theme::draw_rotated_vertical_text(ui, name_rect, &rack.name, name_color, 11.0);
+                theme::draw_rotated_vertical_text(ui, name_rect, &rack.name, name_color, 11.5);
 
                 let meter_area = Rect::from_min_max(
-                    egui::pos2(zone_rect.min.x + 25.0, zone_rect.min.y + 2.0),
-                    egui::pos2(zone_rect.max.x - 2.0, zone_rect.max.y - 2.0),
+                    egui::pos2(zone_rect.min.x + 26.0, zone_rect.min.y + 1.0),
+                    egui::pos2(zone_rect.max.x - 1.0, zone_rect.max.y - 1.0),
                 );
                 paint_strip_meter(ui, rack_id, meter_area, meters.0, meters.1);
                 child_rclick_responses.push(zone_resp);
 
-                // 3. Green Enable/Power LED
+                // 3. Jewel Enable/Power LED
                 let led_resp = draw_mint_led_button(
                     ui,
                     rack.enabled,
@@ -1124,7 +1192,7 @@ fn draw_single_rack_strip(
                         "Rack Disabled (click to enable)"
                     },
                 );
-                if led_resp.clicked() {
+                if led_resp.clicked() || led_resp.changed() {
                     muts.toggle_rack_enabled = Some(rack_id);
                     if !is_multi_selected && !ctrl_held {
                         muts.select_rack = Some(rack_id);
@@ -1132,10 +1200,10 @@ fn draw_single_rack_strip(
                 }
                 child_rclick_responses.push(led_resp);
 
-                // 4. Micro toggles: In (receive_input) / M (muted) / S (solo)
-                ui.allocate_ui(Vec2::new(48.0, ROW_CTRL_H), |ui| {
+                // 4. Tactile Hardware Switches: I (receive_input) / M (muted) / S (solo)
+                ui.allocate_ui(Vec2::new(54.0, ROW_CTRL_H), |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 1.5;
+                        ui.spacing_mut().item_spacing.x = 2.0;
                         let mut next_receive_input = rack.receive_input;
                         if draw_micro_toggle(
                             ui,
@@ -1181,7 +1249,7 @@ fn draw_single_rack_strip(
                     });
                 });
 
-                // 5. Vertical Volume Fader (identical fader_h to IN & M!)
+                // 5. Sculpted Vertical Console Fader (identical fader_h to IN & MST)
                 let prev_gain_db = rack.gain_db;
                 let rack_name_ref = rack.name.as_str();
                 let is_grouped = rack.group_id.is_some();
@@ -1190,7 +1258,7 @@ fn draw_single_rack_strip(
                     &mut rack.gain_db,
                     -48.0..=12.0,
                     0.0,
-                    40.0,
+                    46.0,
                     fader_h,
                     is_selected,
                     None,
@@ -1221,31 +1289,22 @@ fn draw_single_rack_strip(
                 }
                 child_rclick_responses.push(fader_resp);
 
-                // 6. dB Readout
-                ui.allocate_ui(Vec2::new(46.0, ROW_DB_H), |ui| {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new(format!("{:+.1}", rack.gain_db))
-                                .size(9.5)
-                                .monospace()
-                                .color(if is_selected { TEXT_PRIMARY } else { TEXT_MUTED }),
-                        );
-                    });
-                });
+                // 6. Recessed dB Readout capsule
+                draw_strip_db_capsule(ui, rack.gain_db, is_selected);
 
                 // 7. FX active, Group link & Latency clock indicator strip
                 let active_slots = rack.slots.iter().filter(|s| s.enabled && !s.bypassed).count();
                 let (status_rect, status_resp) =
-                    ui.allocate_exact_size(Vec2::new(46.0, ROW_STATUS_H), Sense::click());
-                let fx_center = egui::pos2(status_rect.center().x - 12.0, status_rect.center().y);
+                    ui.allocate_exact_size(Vec2::new(52.0, ROW_STATUS_H), Sense::click());
+                let fx_center = egui::pos2(status_rect.center().x - 14.0, status_rect.center().y);
                 let grp_center = status_rect.center();
-                let lat_center = egui::pos2(status_rect.center().x + 12.0, status_rect.center().y);
+                let lat_center = egui::pos2(status_rect.center().x + 14.0, status_rect.center().y);
                 let fx_color = if active_slots > 0 {
                     AUDIO_YELLOW
                 } else {
-                    Color32::from_rgb(66, 70, 78)
+                    Color32::from_rgb(56, 62, 74)
                 };
-                ui.painter().circle_filled(fx_center, 3.5, fx_color);
+                ui.painter().circle_filled(fx_center, 3.2, fx_color);
 
                 if rack.group_id.is_some() {
                     ui.painter().text(
@@ -1253,15 +1312,15 @@ fn draw_single_rack_strip(
                         egui::Align2::CENTER_CENTER,
                         "G",
                         egui::FontId::monospace(9.0),
-                        FL_MINT_GREEN,
+                        SIGNAL_MINT,
                     );
                 }
 
                 let delay_ms = format_delay_ms(rack_latency_samples, sample_rate);
                 let lat_color = if audio_running && rack_latency_samples > 0 {
-                    FL_MINT_GREEN
+                    SIGNAL_MINT
                 } else {
-                    Color32::from_rgb(66, 70, 78)
+                    Color32::from_rgb(56, 62, 74)
                 };
                 ui.painter().circle_stroke(lat_center, 3.8, Stroke::new(1.2, lat_color));
                 ui.painter().line_segment(
@@ -1292,31 +1351,40 @@ fn draw_single_rack_strip(
                     muts.select_rack = Some(rack_id);
                 }
 
-                // 8. Bottom Routing Socket (Audio Green Knob AND/OR Sidechain Volume Knob)
+                // 8. Bottom TRS Patchbay Jack / Send & Sidechain Rotary Encoders
                 let (sock_rect, sock_resp) =
-                    ui.allocate_exact_size(Vec2::new(46.0, ROW_SOCKET_H), Sense::click_and_drag());
+                    ui.allocate_exact_size(Vec2::new(52.0, ROW_SOCKET_H), Sense::click_and_drag());
                 jack_pos = sock_rect.center();
                 hovered_jack = sock_resp.hovered();
 
                 if is_selected {
+                    if sock_resp.hovered() || sock_resp.dragged() {
+                        ui.ctx().set_cursor_icon(if sock_resp.dragged() {
+                            CursorIcon::Grabbing
+                        } else {
+                            CursorIcon::Grab
+                        });
+                    }
                     paint_source_routing_plug(ui.painter(), sock_rect, sock_resp.hovered());
+                    if sock_resp.has_focus() {
+                        theme::paint_focus_ring(ui.painter(), sock_rect, 6.0);
+                    }
                     if sock_resp.drag_started() {
                         *cable_drag_source = Some(rack_id);
                     }
                     sock_resp.on_hover_text(
-                        "Drag green cable to another rack or Master (M) to route audio",
+                        "Drag patch cable to another channel strip or Master (MST) to route audio",
                     );
                 } else {
                     match (send_from_selected, sc_from_selected) {
-                        // Both audio send AND sidechain send active: draw two side-by-side mini knobs!
-                        (Some(send), Some((sc_slot_id, sc_slot_name, sc_db, _pre))) => {
+                        (Some(send), Some((_, sc_slot_id, sc_slot_name, sc_db, _pre))) => {
                             let left_knob_rect = Rect::from_center_size(
-                                egui::pos2(sock_rect.center().x - 11.0, sock_rect.center().y),
-                                Vec2::splat(20.0),
+                                egui::pos2(sock_rect.center().x - 12.5, sock_rect.center().y),
+                                Vec2::splat(21.0),
                             );
                             let right_knob_rect = Rect::from_center_size(
-                                egui::pos2(sock_rect.center().x + 11.0, sock_rect.center().y),
-                                Vec2::splat(20.0),
+                                egui::pos2(sock_rect.center().x + 12.5, sock_rect.center().y),
+                                Vec2::splat(21.0),
                             );
                             let mut lvl = send.level_db;
                             let k1 = ui
@@ -1327,14 +1395,14 @@ fn draw_single_rack_strip(
                                         &mut lvl,
                                         -48.0..=6.0,
                                         -6.0,
-                                        20.0,
-                                        if send.enabled { FL_CABLE_GREEN } else { TEXT_MUTED },
+                                        21.0,
+                                        if send.enabled { CABLE_ACTIVE } else { TEXT_MUTED },
                                         false,
                                     )
                                 })
                                 .on_hover_ui(|ui| {
                                     ui.label(format!(
-                                        "Audio Send -> {}: {:+.1} dB{}\nRight-click: routing/sidechain options",
+                                        "Audio Bus Send -> {}: {:+.1} dB{}\nRight-click: patch/sidechain options",
                                         rack.name,
                                         lvl,
                                         if send.enabled { "" } else { " (Muted)" }
@@ -1352,14 +1420,14 @@ fn draw_single_rack_strip(
                                         &mut sc_lvl,
                                         -48.0..=24.0,
                                         0.0,
-                                        20.0,
+                                        21.0,
                                         ACCENT_AMBER,
                                         false,
                                     )
                                 })
                                 .on_hover_ui(|ui| {
                                     ui.label(format!(
-                                        "Sidechain Send -> {} ({}): {:+.1} dB\nDouble-click: 0.0 dB | Right-click: SC options",
+                                        "Sidechain Key -> {} ({}): {:+.1} dB\nDouble-click: 0.0 dB | Right-click: SC options",
                                         rack.name, sc_slot_name, sc_lvl
                                     ));
                                 });
@@ -1373,7 +1441,9 @@ fn draw_single_rack_strip(
                                     &rack.name,
                                     Some(send),
                                     sc_from_selected,
-                                    target_sc_slots,
+                                    &rack.slots,
+                                    slot_sidechain_caps,
+                                    scanned_plugins,
                                     muts,
                                     ui,
                                 );
@@ -1385,13 +1455,14 @@ fn draw_single_rack_strip(
                                     &rack.name,
                                     Some(send),
                                     sc_from_selected,
-                                    target_sc_slots,
+                                    &rack.slots,
+                                    slot_sidechain_caps,
+                                    scanned_plugins,
                                     muts,
                                     ui,
                                 );
                             });
                         }
-                        // Audio send only
                         (Some(send), None) => {
                             let mut lvl = send.level_db;
                             let knob_r = ui
@@ -1402,14 +1473,14 @@ fn draw_single_rack_strip(
                                         &mut lvl,
                                         -48.0..=6.0,
                                         -6.0,
-                                        22.0,
-                                        if send.enabled { FL_CABLE_GREEN } else { TEXT_MUTED },
+                                        23.0,
+                                        if send.enabled { CABLE_ACTIVE } else { TEXT_MUTED },
                                         false,
                                     )
                                 })
                                 .on_hover_ui(|ui| {
                                     ui.label(format!(
-                                        "Send -> {}: {:+.1} dB{}\nDouble-click: 0 dB | Right-click: audio/sidechain options",
+                                        "Bus Send -> {}: {:+.1} dB{}\nDouble-click: -6 dB | Right-click: patch/sidechain options",
                                         rack.name,
                                         lvl,
                                         if send.enabled { "" } else { " (Muted)" }
@@ -1425,14 +1496,15 @@ fn draw_single_rack_strip(
                                     &rack.name,
                                     Some(send),
                                     None,
-                                    target_sc_slots,
+                                    &rack.slots,
+                                    slot_sidechain_caps,
+                                    scanned_plugins,
                                     muts,
                                     ui,
                                 );
                             });
                         }
-                        // Sidechain key send only
-                        (None, Some((sc_slot_id, sc_slot_name, sc_db, _pre))) => {
+                        (None, Some((_, sc_slot_id, sc_slot_name, sc_db, _pre))) => {
                             let mut sc_lvl = *sc_db;
                             let knob_r = ui
                                 .put(sock_rect, |ui: &mut egui::Ui| {
@@ -1442,14 +1514,14 @@ fn draw_single_rack_strip(
                                         &mut sc_lvl,
                                         -48.0..=24.0,
                                         0.0,
-                                        22.0,
+                                        23.0,
                                         ACCENT_AMBER,
                                         false,
                                     )
                                 })
                                 .on_hover_ui(|ui| {
                                     ui.label(format!(
-                                        "Sidechain Send -> {} ({}): {:+.1} dB\nDouble-click: 0.0 dB | Right-click: options",
+                                        "Sidechain Key -> {} ({}): {:+.1} dB\nDouble-click: 0.0 dB | Right-click: options",
                                         rack.name, sc_slot_name, sc_lvl
                                     ));
                                 });
@@ -1463,14 +1535,21 @@ fn draw_single_rack_strip(
                                     &rack.name,
                                     None,
                                     sc_from_selected,
-                                    target_sc_slots,
+                                    &rack.slots,
+                                    slot_sidechain_caps,
+                                    scanned_plugins,
                                     muts,
                                     ui,
                                 );
                             });
                         }
-                        // Unconnected socket
                         (None, None) => {
+                            if sock_resp.hovered() && selected_rack_id.is_some() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if sock_resp.has_focus() {
+                                theme::paint_focus_ring(ui.painter(), sock_rect, 6.0);
+                            }
                             let drop_hover = cable_drag_source.is_some() && sock_resp.hovered();
                             paint_target_routing_socket(
                                 ui.painter(),
@@ -1479,13 +1558,18 @@ fn draw_single_rack_strip(
                                 sock_resp.hovered() || drop_hover,
                                 false,
                             );
+                            let kb_patch = sock_resp.has_focus()
+                                && ui.input(|i| {
+                                    i.key_pressed(egui::Key::Enter)
+                                        || i.key_pressed(egui::Key::Space)
+                                });
                             let sock_resp = sock_resp.on_hover_ui(|ui| {
                                 ui.label(format!(
-                                    "Click: Route Audio -> {} | Right-click: Sidechain / Route menu",
+                                    "Click: Patch Audio Bus -> {} | Right-click: Sidechain / Patch menu",
                                     rack.name
                                 ));
                             });
-                            if sock_resp.clicked() {
+                            if sock_resp.clicked() || kb_patch {
                                 if let Some(sid) = selected_rack_id {
                                     muts.add_send = Some((sid, rack_id));
                                 }
@@ -1497,7 +1581,9 @@ fn draw_single_rack_strip(
                                     &rack.name,
                                     None,
                                     None,
-                                    target_sc_slots,
+                                    &rack.slots,
+                                    slot_sidechain_caps,
+                                    scanned_plugins,
                                     muts,
                                     ui,
                                 );
@@ -1509,17 +1595,25 @@ fn draw_single_rack_strip(
         });
 
     let strip_rect = frame_resp.response.rect;
+    // Top specular edge across every strip module; active emerald/amber aura rim on selected strips.
+    ui.painter().line_segment(
+        [
+            egui::pos2(strip_rect.min.x + 6.0, strip_rect.min.y + 1.0),
+            egui::pos2(strip_rect.max.x - 6.0, strip_rect.min.y + 1.0),
+        ],
+        Stroke::new(1.0, theme::SPECULAR_TOP),
+    );
     if is_selected {
         ui.painter().rect_stroke(
             strip_rect,
-            0.0,
-            Stroke::new(1.5, FL_SELECT_BORDER),
+            6.0,
+            Stroke::new(1.5, STRIP_FOCUS_BORDER),
             StrokeKind::Inside,
         );
     } else if is_multi_selected {
         ui.painter().rect_stroke(
             strip_rect,
-            0.0,
+            6.0,
             Stroke::new(1.5, ACCENT_AMBER),
             StrokeKind::Inside,
         );
@@ -1531,8 +1625,7 @@ fn draw_single_rack_strip(
             .pointer_latest_pos()
             .is_some_and(|p| strip_rect.contains(p));
 
-    // Attach unified rack context menu across strip frame & interactive children
-    let rack_snapshot = (rack.id, rack.name.clone(), rack.color, rack.receive_input, rack.route_to_master);
+    // Attach unified rack context menu without per-frame String cloning.
     frame_resp.response.context_menu(|ui| {
         draw_rack_context_menu(
             rack,
@@ -1546,17 +1639,12 @@ fn draw_single_rack_strip(
     });
     for resp in child_rclick_responses {
         resp.context_menu(|ui| {
-            draw_rack_context_menu_from_snapshot(
-                rack_snapshot.0,
-                &rack_snapshot.1,
-                rack_snapshot.2,
-                rack_snapshot.3,
-                rack_snapshot.4,
+            draw_rack_context_menu(
+                rack,
                 rack_index,
                 rack_total,
                 selected_rack_ids,
                 all_rack_names,
-                rack,
                 muts,
                 ui,
             );
@@ -1571,21 +1659,83 @@ fn draw_single_rack_strip(
     }
 }
 
+fn paint_strip_header_cap(
+    painter: &egui::Painter,
+    rect: Rect,
+    jewel_color: Option<Color32>,
+    bg_fill: Color32,
+    outline: Option<Color32>,
+    label: &str,
+    fg_color: Color32,
+) {
+    painter.rect_filled(rect, 4.0, bg_fill);
+    if let Some(jewel) = jewel_color {
+        let cap_rect = Rect::from_min_max(
+            rect.min,
+            egui::pos2(rect.max.x, (rect.min.y + 3.5).min(rect.max.y)),
+        );
+        painter.rect_filled(
+            cap_rect,
+            CornerRadius {
+                nw: 4,
+                ne: 4,
+                sw: 0,
+                se: 0,
+            },
+            jewel,
+        );
+    }
+    if let Some(border_col) = outline {
+        painter.rect_stroke(rect, 4.0, Stroke::new(1.0, border_col), StrokeKind::Inside);
+    } else {
+        painter.rect_stroke(
+            rect,
+            4.0,
+            Stroke::new(1.0, BORDER_SUBTLE),
+            StrokeKind::Inside,
+        );
+    }
+    painter.text(
+        egui::pos2(rect.center().x, rect.center().y + 1.2),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::monospace(10.0),
+        fg_color,
+    );
+}
+
+fn draw_strip_db_capsule(ui: &mut egui::Ui, gain_db: f32, highlighted: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(50.0, ROW_DB_H), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    ui.painter().rect_filled(rect, 3.0, BG_VOID);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("{:+.1}", gain_db),
+        egui::FontId::monospace(9.5),
+        if highlighted { TEXT_PRIMARY } else { TEXT_MUTED },
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_socket_routing_context_menu(
     selected_rack_id: Option<Uuid>,
     target_rack_id: Uuid,
     target_name: &str,
     existing_send: Option<&RackSendConfig>,
-    existing_sc: Option<&(Uuid, String, f32, bool)>,
-    target_sc_slots: &[(Uuid, String, Option<SidechainConfig>)],
+    existing_sc: Option<&(Uuid, Uuid, String, f32, bool)>,
+    target_slots: &[PluginSlotConfig],
+    slot_sidechain_caps: &HashMap<Uuid, bool>,
+    scanned_plugins: &[plugin_host::PluginDescriptor],
     muts: &mut StripMutations,
     ui: &mut egui::Ui,
 ) {
     let Some(sid) = selected_rack_id else {
         return;
     };
-    ui.label(RichText::new(format!("Route -> {target_name}")).small().strong());
+    ui.label(RichText::new(format!("Patch -> {target_name}")).small().strong());
     ui.separator();
     if let Some(send) = existing_send {
         if ui
@@ -1603,13 +1753,13 @@ fn draw_socket_routing_context_menu(
             muts.remove_send = Some((sid, target_rack_id));
             ui.close();
         }
-    } else if ui.button("Route Audio to This Rack (Green Cable)").clicked() {
+    } else if ui.button("Patch Audio Bus to This Strip").clicked() {
         muts.add_send = Some((sid, target_rack_id));
         ui.close();
     }
 
     ui.separator();
-    if let Some((_slot_id, slot_name, _db, pre_fader)) = existing_sc {
+    if let Some((_, _slot_id, slot_name, _db, pre_fader)) = existing_sc {
         ui.label(
             RichText::new(format!("Sidechain Active: {slot_name}"))
                 .small()
@@ -1630,30 +1780,45 @@ fn draw_socket_routing_context_menu(
             muts.remove_sidechain_link = Some((sid, target_rack_id));
             ui.close();
         }
-    } else if target_sc_slots.is_empty() {
-        ui.label(
-            RichText::new("Sidechain: target rack has no SC-capable plugin")
-                .small()
-                .color(TEXT_MUTED),
-        );
-    } else if target_sc_slots.len() == 1 {
-        let (slot_id, slot_name, _) = &target_sc_slots[0];
-        if ui
-            .button(format!("Sidechain to '{slot_name}' (Key)"))
-            .clicked()
-        {
-            muts.set_sidechain_link = Some((sid, target_rack_id, Some(*slot_id), false));
-            ui.close();
-        }
     } else {
-        ui.menu_button("Sidechain to Plugin...", |ui| {
-            for (slot_id, slot_name, _) in target_sc_slots {
-                if ui.button(slot_name).clicked() {
-                    muts.set_sidechain_link = Some((sid, target_rack_id, Some(*slot_id), false));
-                    ui.close();
-                }
+        let sc_capable: Vec<(Uuid, &str)> = target_slots
+            .iter()
+            .filter(|s| {
+                StageHostApp::resolve_slot_sidechain_support(
+                    slot_sidechain_caps,
+                    scanned_plugins,
+                    s,
+                ) != Some(false)
+            })
+            .map(|s| (s.id, s.name.as_str()))
+            .collect();
+
+        if sc_capable.is_empty() {
+            ui.label(
+                RichText::new("Sidechain: target strip has no SC-capable plugin")
+                    .small()
+                    .color(TEXT_MUTED),
+            );
+        } else if sc_capable.len() == 1 {
+            let (slot_id, slot_name) = sc_capable[0];
+            if ui
+                .button(format!("Sidechain Key -> '{slot_name}'"))
+                .clicked()
+            {
+                muts.set_sidechain_link = Some((sid, target_rack_id, Some(slot_id), false));
+                ui.close();
             }
-        });
+        } else {
+            ui.menu_button("Sidechain Key to Plugin...", |ui| {
+                for (slot_id, slot_name) in sc_capable {
+                    if ui.button(slot_name).clicked() {
+                        muts.set_sidechain_link =
+                            Some((sid, target_rack_id, Some(slot_id), false));
+                        ui.close();
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -1708,8 +1873,10 @@ fn draw_rack_context_menu(
             ui.close();
         }
         ui.menu_button("Color All Selected", |ui| {
-            for &(label, rgb) in FL_STRIP_PRESET_COLORS {
-                let swatch = rgb.map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(FL_STRIP_BG);
+            for &(label, rgb) in STRIP_PRESET_COLORS {
+                let swatch = rgb
+                    .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                    .unwrap_or(STRIP_SURFACE);
                 ui.horizontal(|ui| {
                     let (sr, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
                     ui.painter().rect_filled(sr, 2.0, swatch);
@@ -1755,8 +1922,10 @@ fn draw_rack_context_menu(
         ui.close();
     }
     ui.menu_button("Strip Color", |ui| {
-        for &(label, rgb) in FL_STRIP_PRESET_COLORS {
-            let swatch = rgb.map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(FL_STRIP_BG);
+        for &(label, rgb) in STRIP_PRESET_COLORS {
+            let swatch = rgb
+                .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                .unwrap_or(STRIP_SURFACE);
             ui.horizontal(|ui| {
                 let (sr, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
                 ui.painter().rect_filled(sr, 2.0, swatch);
@@ -1836,32 +2005,6 @@ fn draw_rack_context_menu(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_rack_context_menu_from_snapshot(
-    _id: Uuid,
-    _name: &str,
-    _color: Option<[u8; 3]>,
-    _receive_input: bool,
-    _route_to_master: bool,
-    rack_index: usize,
-    rack_total: usize,
-    selected_rack_ids: &[Uuid],
-    all_rack_names: &[(Uuid, String)],
-    rack: &mut RackConfig,
-    muts: &mut StripMutations,
-    ui: &mut egui::Ui,
-) {
-    draw_rack_context_menu(
-        rack,
-        rack_index,
-        rack_total,
-        selected_rack_ids,
-        all_rack_names,
-        muts,
-        ui,
-    );
-}
-
 fn draw_rename_rack_popup(
     app: &mut StageHostApp,
     anchor: Option<Pos2>,
@@ -1884,31 +2027,34 @@ fn draw_rename_rack_popup(
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(BG_PANEL)
-                .stroke(Stroke::new(1.5, FL_SELECT_BORDER))
-                .corner_radius(CornerRadius::same(3))
-                .inner_margin(8.0)
+                .stroke(Stroke::new(1.5, STRIP_FOCUS_BORDER))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(10.0)
                 .show(ui, |ui| {
-                    ui.set_width(210.0);
+                    ui.set_width(214.0);
                     ui.label(RichText::new("Rename & Color Strip").small().strong());
                     let te = ui.add(
-                        egui::TextEdit::singleline(&mut rack.name).desired_width(196.0),
+                        egui::TextEdit::singleline(&mut rack.name).desired_width(198.0),
                     );
                     if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         close_popup = true;
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(5.0);
                     ui.horizontal(|ui| {
-                        for &(_lbl, rgb) in FL_STRIP_PRESET_COLORS {
+                        for &(_lbl, rgb) in STRIP_PRESET_COLORS {
                             let c = rgb
                                 .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-                                .unwrap_or(FL_STRIP_BG);
+                                .unwrap_or(STRIP_SURFACE);
                             let (sr, sresp) =
                                 ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-                            ui.painter().rect_filled(sr, 2.0, c);
+                            if sresp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            ui.painter().rect_filled(sr, 3.0, c);
                             if rack.color == rgb {
                                 ui.painter().rect_stroke(
                                     sr,
-                                    2.0,
+                                    3.0,
                                     Stroke::new(1.5, TEXT_PRIMARY),
                                     StrokeKind::Inside,
                                 );
@@ -1958,46 +2104,75 @@ fn draw_active_routing_cables(
         return;
     };
 
+    let (pk_l, pk_r) = app.rack_meters.get(&sid).copied().unwrap_or((0.0, 0.0));
+    let live_signal = pk_l.max(pk_r);
     let painter = ui.painter().with_clip_rect(cable_clip_rect);
 
-    // Green cable to Master (M)
+    // Draped emerald audio cable to Master (MST)
     if selected_to_master {
         if let Some(m_pos) = master_jack_pos {
-            theme::draw_routing_cable(&painter, *src_pos, m_pos, true, 24.0);
+            theme::draw_routing_cable(
+                &painter,
+                *src_pos,
+                m_pos,
+                true,
+                CableFlavor::AudioBus,
+                live_signal,
+                22.0,
+            );
         }
     }
 
-    // Green cables to Aux/Bus target racks
+    // Draped emerald audio cables to Aux/Bus target racks
     for (idx, send) in selected_sends.iter().enumerate() {
         if let Some((_, dst_pos, _)) = rack_jack_positions
             .iter()
             .find(|(id, _, _)| *id == send.target_rack_id)
         {
-            let drop = 18.0 + ((idx % 4) as f32) * 5.0;
-            theme::draw_routing_cable(&painter, *src_pos, *dst_pos, send.enabled, drop);
+            let drop = 16.0 + ((idx % 4) as f32) * 5.0;
+            theme::draw_routing_cable(
+                &painter,
+                *src_pos,
+                *dst_pos,
+                send.enabled,
+                CableFlavor::AudioBus,
+                if send.enabled { live_signal } else { 0.0 },
+                drop,
+            );
         }
     }
 
-    // Amber-mint Sidechain cables to target racks
+    // Draped studio amber sidechain key cables to target racks
     for (idx, (dst_id, _, _, _, _)) in selected_sc_targets.iter().enumerate() {
         if let Some((_, dst_pos, _)) = rack_jack_positions.iter().find(|(id, _, _)| id == dst_id) {
             let drop = 14.0 + ((idx % 3) as f32) * 5.0;
-            let cp1 = egui::pos2(src_pos.x, src_pos.y + drop);
-            let cp2 = egui::pos2(dst_pos.x, dst_pos.y + drop);
-            painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
-                [*src_pos, cp1, cp2, *dst_pos],
-                false,
-                Color32::TRANSPARENT,
-                Stroke::new(1.5, ACCENT_AMBER),
-            ));
+            theme::draw_routing_cable(
+                &painter,
+                *src_pos,
+                *dst_pos,
+                true,
+                CableFlavor::SidechainKey,
+                live_signal,
+                drop,
+            );
         }
     }
 
-    // Live dragged cable preview
+    // Live dragged patch cable preview
     if let Some(drag_src_id) = app.cable_drag_source {
-        if let Some((_, drag_pos, _)) = rack_jack_positions.iter().find(|(id, _, _)| *id == drag_src_id) {
+        if let Some((_, drag_pos, _)) =
+            rack_jack_positions.iter().find(|(id, _, _)| *id == drag_src_id)
+        {
             if let Some(pointer_pos) = ui.ctx().pointer_latest_pos() {
-                theme::draw_routing_cable(&painter, *drag_pos, pointer_pos, true, 20.0);
+                theme::draw_routing_cable(
+                    &painter,
+                    *drag_pos,
+                    pointer_pos,
+                    true,
+                    CableFlavor::AudioBus,
+                    live_signal,
+                    18.0,
+                );
             }
         }
     }
@@ -2612,7 +2787,7 @@ pub fn draw_right_fx_inspector(app: &mut StageHostApp, ui: &mut egui::Ui) {
                             };
                             ui.painter().line_segment(
                                 [egui::pos2(target_rect.min.x, y), egui::pos2(target_rect.max.x, y)],
-                                Stroke::new(2.5, FL_MINT_GREEN),
+                                Stroke::new(2.5, SIGNAL_MINT),
                             );
                         }
                         if ui.input(|i| i.pointer.any_released()) {
@@ -2831,37 +3006,48 @@ fn draw_inspector_header(
     bind_req: &mut Option<KeybindTarget>,
     ui: &mut egui::Ui,
 ) {
+    let jewel = rack
+        .color
+        .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+        .unwrap_or(SIGNAL_MINT);
     let hdr_resp = egui::Frame::new()
         .fill(BG_PANEL)
         .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
-        .corner_radius(CornerRadius::same(2))
-        .inner_margin(egui::Margin::symmetric(8, 6))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("R{}", rack_index + 1))
-                        .small()
-                        .strong()
-                        .monospace()
-                        .color(FL_MINT_GREEN),
-                );
+                egui::Frame::new()
+                    .fill(BG_VOID)
+                    .stroke(Stroke::new(1.0, jewel))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("CH {:02}", rack_index + 1))
+                                .size(10.0)
+                                .strong()
+                                .monospace()
+                                .color(SIGNAL_MINT),
+                        );
+                    });
                 ui.add(egui::TextEdit::singleline(&mut rack.name).desired_width(f32::INFINITY));
             });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let mut recv_in = rack.receive_input;
                 let in_label = if recv_in {
-                    "Input: LIVE"
+                    "IN: LIVE ADC"
                 } else {
-                    "Input: BUS ONLY"
+                    "IN: BUS ONLY"
                 };
                 if theme::draw_hardware_toggle(
                     ui,
                     &mut recv_in,
                     in_label,
-                    FL_MINT_GREEN,
+                    SIGNAL_MINT,
                     TEXT_ON_ACCENT,
-                    108.0,
+                    110.0,
                 )
                 .on_hover_text("Toggle live audio input into this strip (off for Aux Bus-only)")
                 .changed()
@@ -2872,19 +3058,19 @@ fn draw_inspector_header(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut to_master = rack.route_to_master;
                     let out_label = if to_master {
-                        "Out: Master"
+                        "OUT: MASTER"
                     } else {
-                        "Out: Bus"
+                        "OUT: BUS"
                     };
                     if theme::draw_hardware_toggle(
                         ui,
                         &mut to_master,
                         out_label,
-                        FL_MINT_GREEN,
+                        SIGNAL_MINT,
                         TEXT_ON_ACCENT,
-                        84.0,
+                        92.0,
                     )
-                    .on_hover_text("Toggle direct green cable routing to Master (M)")
+                    .on_hover_text("Toggle direct patch cable routing to Master (MST)")
                     .clicked()
                     {
                         *toggle_route_to_master = true;
@@ -2893,10 +3079,16 @@ fn draw_inspector_header(
             });
         });
 
+    let top_bar = Rect::from_min_max(
+        egui::pos2(hdr_resp.response.rect.min.x + 6.0, hdr_resp.response.rect.min.y),
+        egui::pos2(hdr_resp.response.rect.max.x - 6.0, hdr_resp.response.rect.min.y + 2.5),
+    );
+    ui.painter().rect_filled(top_bar, 1.0, jewel);
+
     let rack_id = rack.id;
     hdr_resp.response.context_menu(|ui| {
         ui.menu_button("Strip Color", |ui| {
-            for &(label, rgb) in FL_STRIP_PRESET_COLORS {
+            for &(label, rgb) in STRIP_PRESET_COLORS {
                 if ui.selectable_label(rack.color == rgb, label).clicked() {
                     rack.color = rgb;
                     *param_dirty = true;
@@ -2996,31 +3188,51 @@ fn draw_inspector_slot_row(
     let sc_active = slot.sidechain.as_ref().is_some_and(|s| s.enabled);
     let mut child_rclick: Vec<egui::Response> = Vec::new();
 
+    let slot_stroke = if params_open || sc_open {
+        Stroke::new(1.0, ACCENT_AMBER)
+    } else if active {
+        Stroke::new(1.0, BORDER_HAIRLINE)
+    } else {
+        Stroke::new(1.0, BORDER_SUBTLE)
+    };
     let frame_resp = egui::Frame::new()
-        .fill(FL_SLOT_BG)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(2))
-        .inner_margin(egui::Margin::symmetric(6, 4))
+        .fill(SLOT_SURFACE)
+        .stroke(slot_stroke)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.set_width((ui.available_width() - 4.0).max(220.0));
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = 5.0;
 
-                // Drag grip + expand chevron
+                // Precision 6-dot machined vector drag grip + parameter drawer toggle
                 let (grip_rect, grip_resp) =
                     ui.allocate_exact_size(Vec2::new(14.0, 20.0), Sense::click_and_drag());
-                ui.painter().text(
-                    grip_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "::",
-                    egui::FontId::monospace(10.0),
-                    if grip_resp.hovered() { TEXT_PRIMARY } else { TEXT_MUTED },
-                );
+                if grip_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                }
+                let dot_col = if grip_resp.hovered() || params_open {
+                    ACCENT_AMBER
+                } else {
+                    TEXT_MUTED
+                };
+                for row in [-4.0_f32, 0.0, 4.0] {
+                    for col in [-2.2_f32, 2.2] {
+                        ui.painter().circle_filled(
+                            egui::pos2(grip_rect.center().x + col, grip_rect.center().y + row),
+                            1.2,
+                            dot_col,
+                        );
+                    }
+                }
+                if grip_resp.has_focus() {
+                    theme::paint_focus_ring(ui.painter(), grip_rect, 3.0);
+                }
                 if grip_resp.drag_started() {
                     *slot_drag_source = Some((rack_id, index));
                 }
                 if grip_resp
-                    .on_hover_text("Drag up/down to reorder plugin • Click to expand params")
+                    .on_hover_text("Drag up/down to reorder plugin | Click to expand parameters")
                     .clicked()
                 {
                     if params_open {
@@ -3031,32 +3243,49 @@ fn draw_inspector_slot_row(
                 }
 
                 // Slot Name (drag up/down OR click to open GUI/Params OR right-click for menu)
-                let label = if slot.preset_name != "Default" && !slot.preset_name.is_empty() {
-                    format!("{} ({})", slot.name, slot.preset_name)
-                } else {
-                    slot.name.clone()
-                };
+                let has_custom_preset =
+                    slot.preset_name != "Default" && !slot.preset_name.is_empty();
                 let name_color = if active { TEXT_PRIMARY } else { TEXT_MUTED };
-                let right_controls_w = if sc_active { 138.0 } else { 114.0 };
+                let right_controls_w = if sc_active { 142.0 } else { 118.0 };
                 let name_w = (ui.available_width() - right_controls_w).max(52.0);
                 let (name_rect, name_resp) =
                     ui.allocate_exact_size(Vec2::new(name_w, 20.0), Sense::click_and_drag());
-                ui.painter().with_clip_rect(name_rect).text(
-                    egui::pos2(name_rect.min.x + 2.0, name_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    &label,
-                    egui::FontId::proportional(12.5),
-                    name_color,
-                );
+                if name_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let clipped_name = ui.painter().with_clip_rect(name_rect);
+                if has_custom_preset {
+                    let disp = format!("{} ({})", slot.name, slot.preset_name);
+                    clipped_name.text(
+                        egui::pos2(name_rect.min.x + 2.0, name_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &disp,
+                        egui::FontId::proportional(12.5),
+                        name_color,
+                    );
+                } else {
+                    clipped_name.text(
+                        egui::pos2(name_rect.min.x + 2.0, name_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &slot.name,
+                        egui::FontId::proportional(12.5),
+                        name_color,
+                    );
+                }
                 if name_resp.drag_started() {
                     *slot_drag_source = Some((rack_id, index));
                 }
+                let slot_name_ref = &slot.name;
+                let preset_ref = &slot.preset_name;
                 let name_resp = name_resp.on_hover_ui(|ui| {
-                    if is_external && has_editor {
-                        ui.label(format!("{label}\nClick: Open GUI | Drag: Reorder | Right-click: Menu"));
+                    let act_hint = if is_external && has_editor {
+                        "Click: Open GUI"
                     } else {
-                        ui.label(format!("{label}\nClick: Toggle params | Drag: Reorder | Right-click: Menu"));
-                    }
+                        "Click: Toggle params"
+                    };
+                    ui.label(format!(
+                        "{slot_name_ref} [{preset_ref}]\n{act_hint} | Drag: Reorder | Right-click: Menu"
+                    ));
                 });
                 if name_resp.clicked() {
                     if is_external && has_editor {
@@ -3082,7 +3311,7 @@ fn draw_inspector_slot_row(
                             "Plugin Disabled/Bypassed (click to enable)"
                         },
                     );
-                    if led_resp.clicked() {
+                    if led_resp.clicked() || led_resp.changed() {
                         act.slot_toggle = Some(SlotToggleAction::ToggleLed);
                     }
 
@@ -3094,7 +3323,7 @@ fn draw_inspector_slot_row(
                         0.0..=100.0,
                         100.0,
                         20.0,
-                        FL_MINT_GREEN,
+                        SIGNAL_MINT,
                         false,
                     )
                     .on_hover_ui(|ui| {
@@ -3361,37 +3590,53 @@ fn draw_slot_context_menu(
     }
 }
 
-/// Boxed '+' icon button displayed directly beneath the currently added plugin slots.
+/// Sculpted '+ Insert Plugin' module slot button displayed beneath added plugin slots.
 fn draw_boxed_add_plugin_button(ui: &mut egui::Ui) -> bool {
     let w = (ui.available_width() - 4.0).max(220.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let kb_click = resp.has_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
         let fill = if hovered {
-            Color32::from_rgb(40, 54, 48)
+            SIGNAL_MINT_DIM
         } else {
-            Color32::from_rgb(30, 33, 38)
+            BG_PANEL
         };
-        let stroke_color = if hovered { FL_MINT_GREEN } else { BORDER_HAIRLINE };
+        let stroke_color = if hovered { SIGNAL_MINT } else { BORDER_HAIRLINE };
         let painter = ui.painter();
-        painter.rect_filled(rect, 3.0, fill);
-        painter.rect_stroke(rect, 3.0, Stroke::new(1.0, stroke_color), StrokeKind::Inside);
+        theme::paint_module_card(painter, rect, 6.0, fill, stroke_color);
+        if resp.has_focus() {
+            theme::paint_focus_ring(painter, rect, 6.0);
+        }
 
-        // Centered '+' icon inside a subtle inner square box
-        let c = rect.center();
-        let box_rect = Rect::from_center_size(c, Vec2::splat(18.0));
-        painter.rect_stroke(box_rect, 2.0, Stroke::new(1.0, stroke_color), StrokeKind::Inside);
-        let plus_color = if hovered { FL_MINT_GREEN } else { TEXT_SECONDARY };
+        let icon_c = egui::pos2(rect.center().x - 42.0, rect.center().y);
+        let box_rect = Rect::from_center_size(icon_c, Vec2::splat(17.0));
+        painter.rect_filled(box_rect, 4.0, BG_VOID);
+        painter.rect_stroke(box_rect, 4.0, Stroke::new(1.0, stroke_color), StrokeKind::Inside);
+        let plus_color = if hovered { SIGNAL_MINT } else { TEXT_PRIMARY };
         painter.line_segment(
-            [egui::pos2(c.x - 4.5, c.y), egui::pos2(c.x + 4.5, c.y)],
-            Stroke::new(1.8, plus_color),
+            [egui::pos2(icon_c.x - 4.0, icon_c.y), egui::pos2(icon_c.x + 4.0, icon_c.y)],
+            Stroke::new(1.6, plus_color),
         );
         painter.line_segment(
-            [egui::pos2(c.x, c.y - 4.5), egui::pos2(c.x, c.y + 4.5)],
-            Stroke::new(1.8, plus_color),
+            [egui::pos2(icon_c.x, icon_c.y - 4.0), egui::pos2(icon_c.x, icon_c.y + 4.0)],
+            Stroke::new(1.6, plus_color),
+        );
+        painter.text(
+            egui::pos2(icon_c.x + 15.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "Insert Plugin",
+            egui::FontId::proportional(12.0),
+            if hovered { SIGNAL_MINT } else { TEXT_SECONDARY },
         );
     }
-    resp.on_hover_text("Insert VST3, CLAP, or Built-In plugin").clicked()
+    resp.on_hover_text("Insert VST3, VST2, CLAP, or Built-In DSP module")
+        .clicked()
+        || kb_click
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3409,11 +3654,11 @@ fn draw_inspector_bottom_controls(
     egui::Frame::new()
         .fill(BG_WELL)
         .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
-        .corner_radius(CornerRadius::same(2))
+        .corner_radius(CornerRadius::same(6))
         .inner_margin(8.0)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Gain").small().color(TEXT_MUTED));
+                ui.label(RichText::new("TRIM").small().monospace().color(TEXT_MUTED));
                 let prev_gain = rack.gain_db;
                 if ui
                     .add(
@@ -3431,7 +3676,8 @@ fn draw_inspector_bottom_controls(
                         *gain_delta = Some((rack.id, rack.group_id, delta));
                     }
                 }
-                ui.label(RichText::new("Width").small().color(TEXT_MUTED));
+                ui.add_space(6.0);
+                ui.label(RichText::new("M/S WIDTH").small().monospace().color(TEXT_MUTED));
                 *param_dirty |= ui
                     .add(
                         egui::DragValue::new(&mut rack.width)
@@ -3439,46 +3685,63 @@ fn draw_inspector_bottom_controls(
                             .speed(0.02)
                             .fixed_decimals(2),
                     )
-                    .on_hover_text("M/S Stereo Width (0 = Mono, 1 = Normal, 2 = Wide)")
+                    .on_hover_text("Mid/Side Stereo Field Width (0 = Mono, 1 = Unity, 2 = Wide)")
                     .changed();
             });
-            ui.add_space(4.0);
+            ui.add_space(5.0);
             let (bar_rect, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 10.0), Sense::hover());
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 14.0), Sense::hover());
+            ui.painter().rect_filled(bar_rect, 3.0, BG_PANEL);
+            ui.painter().rect_stroke(
+                bar_rect,
+                3.0,
+                Stroke::new(1.0, BORDER_SUBTLE),
+                StrokeKind::Inside,
+            );
+            let mid_x = bar_rect.center().x;
             let mid_y = bar_rect.center().y;
             ui.painter().line_segment(
-                [egui::pos2(bar_rect.min.x, mid_y), egui::pos2(bar_rect.max.x, mid_y)],
+                [egui::pos2(mid_x, bar_rect.min.y + 2.0), egui::pos2(mid_x, bar_rect.max.y - 2.0)],
                 Stroke::new(1.0, BORDER_HAIRLINE),
             );
-            let half_span = (bar_rect.width() * 0.45) * (rack.width / 2.0).clamp(0.05, 1.0);
-            ui.painter().line_segment(
-                [
-                    egui::pos2(bar_rect.center().x - half_span, mid_y),
-                    egui::pos2(bar_rect.center().x + half_span, mid_y),
-                ],
-                Stroke::new(2.2, FL_MINT_GREEN),
+            let half_span = ((bar_rect.width() - 12.0) * 0.5) * (rack.width / 2.0).clamp(0.03, 1.0);
+            let span_rect = Rect::from_min_max(
+                egui::pos2(mid_x - half_span, mid_y - 2.0),
+                egui::pos2(mid_x + half_span, mid_y + 2.0),
             );
+            ui.painter().rect_filled(span_rect, 2.0, SIGNAL_MINT_DIM);
+            ui.painter().line_segment(
+                [egui::pos2(mid_x - half_span, mid_y), egui::pos2(mid_x + half_span, mid_y)],
+                Stroke::new(2.0, SIGNAL_MINT),
+            );
+            ui.painter().circle_filled(egui::pos2(mid_x - half_span, mid_y), 2.5, SIGNAL_MINT);
+            ui.painter().circle_filled(egui::pos2(mid_x + half_span, mid_y), 2.5, SIGNAL_MINT);
         });
 
-    ui.add_space(4.0);
+    ui.add_space(5.0);
 
-    // Outgoing Audio Cables (tidy vertical list)
+    // Outgoing Audio Patch Cables matrix
     let mut remove_idx = None;
     let mut add_target = None;
     egui::Frame::new()
         .fill(BG_WELL)
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(2))
-        .inner_margin(6.0)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(8.0)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("CABLES").small().strong().color(FL_CABLE_GREEN));
+                ui.label(
+                    RichText::new("PATCH CABLES")
+                        .small()
+                        .strong()
+                        .color(CABLE_ACTIVE),
+                );
                 if all_rack_names.len() > 1 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         egui::ComboBox::from_id_salt(("inspector_add_send", rack.id))
-                            .selected_text("+ Cable")
-                            .width(86.0)
+                            .selected_text("+ Patch")
+                            .width(88.0)
                             .show_ui(ui, |ui| {
                                 for (id, name) in all_rack_names {
                                     let already = *id == rack.id
@@ -3494,12 +3757,12 @@ fn draw_inspector_bottom_controls(
 
             if rack.sends.is_empty() {
                 ui.label(
-                    RichText::new("No bus send cables (Master only or click + Cable)")
+                    RichText::new("No bus patch cords (routed to Master or click + Patch)")
                         .small()
                         .color(TEXT_MUTED),
                 );
             } else {
-                ui.add_space(3.0);
+                ui.add_space(4.0);
                 for (idx, send) in rack.sends.iter_mut().enumerate() {
                     let target_name = all_rack_names
                         .iter()
@@ -3509,7 +3772,7 @@ fn draw_inspector_bottom_controls(
                     let row_w = ui.available_width();
                     ui.horizontal(|ui| {
                         ui.set_width(row_w);
-                        let left_w = (row_w - 94.0).max(80.0);
+                        let left_w = (row_w - 96.0).max(80.0);
                         ui.allocate_ui_with_layout(
                             Vec2::new(left_w, 20.0),
                             egui::Layout::left_to_right(egui::Align::Center),
@@ -3531,14 +3794,23 @@ fn draw_inspector_bottom_controls(
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("x").small().color(AUDIO_RED))
-                                        .min_size(Vec2::new(18.0, 18.0)),
-                                )
-                                .on_hover_text("Disconnect cable")
-                                .clicked()
-                            {
+                            let (x_rect, x_resp) =
+                                ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                            if x_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                ui.painter().rect_filled(x_rect, 3.0, theme::AUDIO_RED_DIM);
+                            }
+                            let xc = x_rect.center();
+                            let x_col = if x_resp.hovered() { AUDIO_RED } else { TEXT_MUTED };
+                            ui.painter().line_segment(
+                                [egui::pos2(xc.x - 3.0, xc.y - 3.0), egui::pos2(xc.x + 3.0, xc.y + 3.0)],
+                                Stroke::new(1.4, x_col),
+                            );
+                            ui.painter().line_segment(
+                                [egui::pos2(xc.x + 3.0, xc.y - 3.0), egui::pos2(xc.x - 3.0, xc.y + 3.0)],
+                                Stroke::new(1.4, x_col),
+                            );
+                            if x_resp.on_hover_text("Unplug patch cable").clicked() {
                                 remove_idx = Some(idx);
                             }
                             *param_dirty |= ui
@@ -3670,17 +3942,33 @@ fn propagate_grouped_gain_delta(
 }
 
 fn draw_mint_led_button(ui: &mut egui::Ui, active: bool, tooltip: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(ROW_LED_H), Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::splat(ROW_LED_H), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if resp.has_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space))
+    {
+        resp.mark_changed();
+    }
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
+        if resp.has_focus() {
+            theme::paint_focus_ring(painter, rect, 4.0);
+        }
         let c = rect.center();
         if active {
-            painter.circle_filled(c, 6.2, FL_MINT_DIM);
-            painter.circle_filled(c, 4.3, FL_MINT_GREEN);
+            painter.circle_filled(c, 6.4, SIGNAL_MINT_DIM);
+            painter.circle_filled(c, 4.3, SIGNAL_MINT);
+            painter.circle_filled(
+                egui::pos2(c.x - 1.1, c.y - 1.1),
+                1.2,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 145),
+            );
         } else {
-            painter.circle_filled(c, 4.3, Color32::from_rgb(48, 52, 58));
+            painter.circle_filled(c, 4.3, Color32::from_rgb(38, 44, 54));
         }
-        painter.circle_stroke(c, 4.5, Stroke::new(1.0, Color32::from_rgb(16, 18, 21)));
+        painter.circle_stroke(c, 4.5, Stroke::new(1.0, BG_VOID));
     }
     resp.on_hover_text(tooltip)
 }
@@ -3693,20 +3981,28 @@ fn draw_micro_toggle(
     active_fg: Color32,
     tooltip: &str,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(15.0, ROW_CTRL_H), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(16.5, ROW_CTRL_H), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let kb_toggle = resp.has_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let fill = if *active {
             active_bg
         } else if resp.hovered() {
-            Color32::from_rgb(46, 50, 58)
+            Color32::from_rgb(44, 50, 62)
         } else {
-            Color32::from_rgb(33, 36, 41)
+            Color32::from_rgb(30, 35, 44)
         };
-        let border = if *active { active_bg } else { BORDER_SUBTLE };
-        let fg = if *active { active_fg } else { TEXT_MUTED };
-        painter.rect_filled(rect, 2.0, fill);
-        painter.rect_stroke(rect, 2.0, Stroke::new(1.0, border), StrokeKind::Inside);
+        let border = if *active { active_bg } else { BORDER_HAIRLINE };
+        let fg = if *active { active_fg } else { TEXT_SECONDARY };
+        painter.rect_filled(rect, 3.5, fill);
+        painter.rect_stroke(rect, 3.5, Stroke::new(1.0, border), StrokeKind::Inside);
+        if resp.has_focus() {
+            theme::paint_focus_ring(painter, rect, 3.5);
+        }
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -3715,7 +4011,7 @@ fn draw_micro_toggle(
             fg,
         );
     }
-    if resp.on_hover_text(tooltip).clicked() {
+    if resp.on_hover_text(tooltip).clicked() || kb_toggle {
         *active = !*active;
         return true;
     }
@@ -3724,53 +4020,76 @@ fn draw_micro_toggle(
 
 fn paint_strip_meter(
     ui: &egui::Ui,
-    _rack_id: Uuid,
+    rack_id: Uuid,
     rect: Rect,
     peak_l: f32,
     peak_r: f32,
 ) {
+    let clipped = peak_l >= 0.99 || peak_r >= 0.99;
     let painter = ui.painter();
-    painter.rect_filled(rect, 1.0, BG_WELL);
-    painter.rect_stroke(rect, 1.0, Stroke::new(1.0, BORDER_SUBTLE), StrokeKind::Inside);
+    painter.rect_filled(rect, 2.0, BG_VOID);
+    painter.rect_stroke(
+        rect,
+        2.0,
+        Stroke::new(1.0, if clipped { AUDIO_RED } else { BORDER_SUBTLE }),
+        StrokeKind::Inside,
+    );
 
-    let inner = rect.shrink(1.5);
-    let half_w = ((inner.width() - 1.5) * 0.5).max(2.0);
+    // Top 2.5px clip jewel indicator
+    let clip_bar = Rect::from_min_max(
+        egui::pos2(rect.min.x + 2.0, rect.min.y + 1.8),
+        egui::pos2(rect.max.x - 2.0, rect.min.y + 4.3),
+    );
+    painter.rect_filled(
+        clip_bar,
+        1.0,
+        if clipped {
+            AUDIO_RED
+        } else {
+            Color32::from_rgb(28, 22, 24)
+        },
+    );
+
+    let inner = Rect::from_min_max(
+        egui::pos2(rect.min.x + 2.2, rect.min.y + 6.0),
+        egui::pos2(rect.max.x - 2.2, rect.max.y - 2.2),
+    );
+    let half_w = ((inner.width() - 2.0) * 0.5).max(2.0);
     let l_rect = Rect::from_min_size(inner.min, Vec2::new(half_w, inner.height()));
     let r_rect = Rect::from_min_size(
-        egui::pos2(inner.min.x + half_w + 1.5, inner.min.y),
+        egui::pos2(inner.min.x + half_w + 2.0, inner.min.y),
         Vec2::new(half_w, inner.height()),
     );
-    for (bar_rect, peak) in [(l_rect, peak_l), (r_rect, peak_r)] {
-        let db = audio_core::linear_to_db(peak);
-        let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-        if norm > 0.002 {
-            let h = bar_rect.height() * norm;
-            let fill_rect = Rect::from_min_size(
-                egui::pos2(bar_rect.min.x, bar_rect.max.y - h),
-                Vec2::new(bar_rect.width(), h),
-            );
-            let color = if db >= -1.0 {
-                AUDIO_RED
-            } else if db >= -9.0 {
-                AUDIO_YELLOW
-            } else {
-                FL_MINT_GREEN
-            };
-            painter.rect_filled(fill_rect, 0.5, color);
-        }
-    }
+    let _ = rack_id;
+    theme::paint_segmented_vertical_bar(painter, l_rect, peak_l, peak_l);
+    theme::paint_segmented_vertical_bar(painter, r_rect, peak_r, peak_r);
 }
 
+/// Paints a machined 1/4-inch TRS source patchbay jack on the selected strip.
 fn paint_source_routing_plug(painter: &egui::Painter, rect: Rect, hovered: bool) {
     let c = rect.center();
-    let color = if hovered { TEXT_PRIMARY } else { FL_MINT_GREEN };
-    painter.circle_filled(c, 8.5, FL_MINT_DIM);
-    painter.circle_stroke(c, 8.5, Stroke::new(1.2, color));
-    painter.line_segment([egui::pos2(c.x, c.y - 4.0), egui::pos2(c.x, c.y + 4.0)], Stroke::new(1.8, color));
-    painter.line_segment([egui::pos2(c.x - 3.5, c.y + 0.5), egui::pos2(c.x, c.y + 4.5)], Stroke::new(1.6, color));
-    painter.line_segment([egui::pos2(c.x + 3.5, c.y + 0.5), egui::pos2(c.x, c.y + 4.5)], Stroke::new(1.6, color));
+    let ring_col = if hovered { TEXT_PRIMARY } else { SIGNAL_MINT };
+    painter.circle_filled(c, 10.5, BG_VOID);
+    painter.circle_stroke(c, 10.5, Stroke::new(1.2, BORDER_HAIRLINE));
+    painter.circle_filled(c, 8.2, SIGNAL_MINT_DIM);
+    painter.circle_stroke(c, 8.2, Stroke::new(1.5, ring_col));
+
+    // Machined center bore + downward patch-out arrow cue.
+    painter.line_segment(
+        [egui::pos2(c.x, c.y - 3.6), egui::pos2(c.x, c.y + 3.6)],
+        Stroke::new(1.8, ring_col),
+    );
+    painter.line_segment(
+        [egui::pos2(c.x - 3.0, c.y + 0.6), egui::pos2(c.x, c.y + 3.8)],
+        Stroke::new(1.6, ring_col),
+    );
+    painter.line_segment(
+        [egui::pos2(c.x + 3.0, c.y + 0.6), egui::pos2(c.x, c.y + 3.8)],
+        Stroke::new(1.6, ring_col),
+    );
 }
 
+/// Paints a machined 1/4-inch TRS target patchbay socket on destination strips & Master.
 fn paint_target_routing_socket(
     painter: &egui::Painter,
     rect: Rect,
@@ -3779,24 +4098,37 @@ fn paint_target_routing_socket(
     is_master: bool,
 ) {
     let c = rect.center();
+    painter.circle_filled(c, 10.2, BG_VOID);
     if connected {
-        painter.circle_filled(c, 9.5, FL_MINT_DIM);
+        painter.circle_filled(c, 8.2, SIGNAL_MINT_DIM);
         painter.circle_stroke(
             c,
             9.5,
-            Stroke::new(2.0, if hovered { TEXT_PRIMARY } else { FL_CABLE_GREEN }),
+            Stroke::new(1.8, if hovered { TEXT_PRIMARY } else { CABLE_ACTIVE }),
         );
-        painter.circle_filled(c, 3.5, FL_MINT_GREEN);
+        painter.circle_filled(c, 3.4, SIGNAL_MINT);
     } else {
-        let color = if hovered {
-            FL_MINT_GREEN
+        let bezel = if hovered {
+            SIGNAL_MINT
         } else if is_master {
-            Color32::from_rgb(94, 128, 112)
+            Color32::from_rgb(74, 96, 88)
         } else {
-            Color32::from_rgb(72, 132, 108)
+            BORDER_HAIRLINE
         };
-        painter.line_segment([egui::pos2(c.x - 4.0, c.y + 2.0), egui::pos2(c.x, c.y - 3.0)], Stroke::new(1.6, color));
-        painter.line_segment([egui::pos2(c.x + 4.0, c.y + 2.0), egui::pos2(c.x, c.y - 3.0)], Stroke::new(1.6, color));
+        painter.circle_stroke(c, 9.2, Stroke::new(1.2, bezel));
+        painter.circle_filled(c, 4.2, Color32::from_rgb(18, 22, 28));
+        painter.circle_stroke(
+            c,
+            4.2,
+            Stroke::new(
+                1.0,
+                if hovered {
+                    SIGNAL_MINT
+                } else {
+                    Color32::from_rgb(66, 84, 78)
+                },
+            ),
+        );
     }
 }
 
@@ -3807,7 +4139,7 @@ mod tests {
     use session_core::{BuiltInEffectKind, PluginSlotConfig};
 
     #[test]
-    fn fl_mixer_renders_equal_strips_cables_and_dynamic_slots() {
+    fn studio_mixer_renders_equal_strips_cables_and_dynamic_slots() {
         let mut session = session_core::SessionConfig::default();
         let mut mic = RackConfig::new("Mic");
         mic.color = Some([48, 114, 136]);
@@ -3987,5 +4319,119 @@ mod tests {
         let action = app.session.key_bindings[0].action.clone();
         app.execute_key_binding_action(&action);
         assert!(!app.session.racks[0].enabled);
+    }
+
+    #[test]
+    fn full_borderless_console_renders_at_default_and_min_breakpoints() {
+        let mut session = session_core::SessionConfig::default();
+        let mut ch1 = RackConfig::new("Lead Guitar");
+        ch1.color = Some([226, 154, 52]);
+        let mut bus = RackConfig::new("Plate Verb");
+        bus.receive_input = false;
+        bus.color = Some([56, 176, 204]);
+        ch1.sends.push(RackSendConfig {
+            target_rack_id: bus.id,
+            level_db: -6.0,
+            enabled: true,
+        });
+        let ch1_id = ch1.id;
+        session.racks = vec![ch1, bus];
+
+        let mut app = StageHostApp::new_for_ui_test(session);
+        app.selected_rack_id = Some(ch1_id);
+        app.tuner_enabled = true;
+
+        let ctx = egui::Context::default();
+        theme::configure_studio_theme(&ctx);
+
+        for viewport_size in [egui::vec2(1320.0, 780.0), egui::vec2(960.0, 560.0)] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, viewport_size)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::Panel::top("console_header_bridge").show(ui, |ui| {
+                    crate::panels::draw_unified_studio_header(&mut app, ui);
+                });
+                egui::Panel::bottom("bottom_status").show(ui, |ui| {
+                    crate::panels::draw_bottom_status_bar(&app, ui);
+                });
+                egui::Panel::left("left_sidebar")
+                    .default_size(260.0)
+                    .show(ui, |ui| {
+                        crate::panels::draw_left_sidebar(&mut app, ui);
+                    });
+                egui::Panel::right("right_fx_inspector")
+                    .default_size(348.0)
+                    .show(ui, |ui| {
+                        draw_right_fx_inspector(&mut app, ui);
+                    });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw_center_mixer_strips(&mut app, ui);
+                });
+                theme::handle_borderless_resize_and_frame(ui.ctx(), true);
+            });
+            out.textures_delta.clear();
+            assert!(!out.shapes.is_empty());
+        }
+    }
+
+    #[test]
+    fn header_bridge_emits_start_drag_on_move_and_never_on_stationary_click() {
+        let session = session_core::SessionConfig::default();
+        let mut app = StageHostApp::new_for_ui_test(session);
+        let ctx = egui::Context::default();
+        theme::configure_studio_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1320.0, 780.0));
+        let drag_pt = egui::pos2(560.0, 20.0);
+
+        // Frame 1: Stationary primary mouse press on center OLED/bridge -> must NOT emit StartDrag yet.
+        let mut out_press = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(drag_pt),
+                    egui::Event::PointerButton {
+                        pos: drag_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::top("console_header_bridge").show(ui, |ui| {
+                    crate::panels::draw_unified_studio_header(&mut app, ui);
+                });
+            },
+        );
+        out_press.textures_delta.clear();
+        let cmds_press = &out_press.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            !cmds_press.contains(&egui::ViewportCommand::StartDrag),
+            "stationary click must not lock winit dragging state"
+        );
+
+        // Frame 2: Pointer moves while primary button remains held -> MUST emit StartDrag once!
+        let moved_pt = egui::pos2(566.0, 22.0);
+        let mut out_move = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(moved_pt)],
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::top("console_header_bridge").show(ui, |ui| {
+                    crate::panels::draw_unified_studio_header(&mut app, ui);
+                });
+            },
+        );
+        out_move.textures_delta.clear();
+        let cmds_move = &out_move.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            cmds_move.contains(&egui::ViewportCommand::StartDrag),
+            "moving held pointer on header bridge must emit ViewportCommand::StartDrag, got {cmds_move:?}"
+        );
     }
 }

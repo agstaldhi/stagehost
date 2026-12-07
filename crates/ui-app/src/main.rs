@@ -55,14 +55,14 @@ fn trim_windows_working_set() {
 #[cfg(not(windows))]
 fn trim_windows_working_set() {}
 
-fn build_native_options(app_icon: Option<&Arc<egui::IconData>>) -> eframe::NativeOptions {
-    let mut viewport = egui::ViewportBuilder::default()
+fn build_native_options(app_icon: &Arc<egui::IconData>) -> eframe::NativeOptions {
+    let viewport = egui::ViewportBuilder::default()
         .with_title("StageHost RS - Live Audio & Plugin Host")
-        .with_inner_size([1280.0, 760.0])
-        .with_min_inner_size([920.0, 560.0]);
-    if let Some(icon_arc) = app_icon {
-        viewport = viewport.with_icon(Arc::clone(icon_arc));
-    }
+        .with_inner_size([1320.0, 780.0])
+        .with_min_inner_size([960.0, 560.0])
+        .with_decorations(false)
+        .with_has_shadow(true)
+        .with_icon(Arc::clone(app_icon));
 
     eframe::NativeOptions {
         viewport,
@@ -128,8 +128,13 @@ fn main() -> ExitCode {
         .with_max_level(tracing::Level::INFO)
         .init();
 
-    let start_in_tray = should_start_in_tray_for_args(&args, app::should_autostart_to_tray());
-    let app_icon = icon::load_window_icon().map(Arc::new);
+    let autostart_pref = if args.iter().any(|arg| arg == "--autostart") {
+        app::should_autostart_to_tray()
+    } else {
+        false
+    };
+    let start_in_tray = should_start_in_tray_for_args(&args, autostart_pref);
+    let app_icon = icon::viewport_icon_for_platform();
     let shared_app: Rc<RefCell<Option<app::StageHostApp>>> = Rc::new(RefCell::new(None));
 
     if start_in_tray {
@@ -149,13 +154,14 @@ fn main() -> ExitCode {
     }
 
     loop {
-        let native_options = build_native_options(app_icon.as_ref());
+        let native_options = build_native_options(&app_icon);
         let shared_for_creator = Rc::clone(&shared_app);
 
         let run_result = eframe::run_native(
             "StageHost RS",
             native_options,
             Box::new(move |cc| {
+                icon::apply_native_window_icons();
                 let needs_init = shared_for_creator.borrow().is_none();
                 if needs_init {
                     let initialized = app::StageHostApp::new(cc);

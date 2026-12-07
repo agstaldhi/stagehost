@@ -148,7 +148,25 @@ pub struct PendingUiConfigLoad {
     pub painted_loading_frame: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineTransition {
+    Starting,
+    Stopping,
+    Restarting,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PendingEngineCommand {
+    pub transition: EngineTransition,
+    pub painted_feedback_frame: bool,
+}
+
 type DriverProbeResult = (Option<String>, Result<DriverNotes, String>);
+type DeviceEnumResult = (
+    Result<Vec<AudioDeviceInfo>, String>,
+    Result<Vec<AudioDeviceInfo>, String>,
+    bool,
+);
 
 pub struct StageHostApp {
     pub audio_engine: AudioEngine,
@@ -169,6 +187,7 @@ pub struct StageHostApp {
     pub driver_notes_loading: bool,
     pub driver_notes_error: Option<String>,
     driver_probe_rx: Option<Receiver<DriverProbeResult>>,
+    device_enum_rx: Option<Receiver<DeviceEnumResult>>,
     pub input_enabled: bool,
     pub input_gain_db: f32,
     pub input_mode: InputChannelMode,
@@ -258,6 +277,7 @@ pub struct StageHostApp {
     autosave_pending_since: Option<Instant>,
     pending_open_editor: Option<(Uuid, Uuid, String)>,
     pub pending_ui_config_load: Option<PendingUiConfigLoad>,
+    pub pending_engine_cmd: Option<PendingEngineCommand>,
     pub(crate) browser_catalog_dirty: bool,
     pub(crate) browser_catalog_cache: Vec<panels::PluginBrowserItem>,
     pub(crate) browser_vendors_cache: Vec<(String, usize)>,
@@ -368,6 +388,12 @@ fn load_startup_bundle() -> (AppSettingsBundle, bool, bool) {
 
 /// Returns whether launching via Windows Startup (`--autostart`) should stay in the system tray.
 pub fn should_autostart_to_tray() -> bool {
+    let prefs_file = app_preferences_path();
+    if prefs_file.is_file() {
+        if let Ok(prefs) = load_host_preferences(&prefs_file) {
+            return prefs.start_in_tray_on_autostart;
+        }
+    }
     load_startup_bundle().0.preferences.start_in_tray_on_autostart
 }
 
@@ -442,6 +468,7 @@ impl StageHostApp {
             driver_notes_loading: false,
             driver_notes_error: None,
             driver_probe_rx: None,
+            device_enum_rx: None,
             input_enabled: prefs.input_enabled,
             input_gain_db: prefs.input_gain_db,
             input_mode: prefs.input_mode,
@@ -536,6 +563,7 @@ impl StageHostApp {
             autosave_pending_since: None,
             pending_open_editor: None,
             pending_ui_config_load: None,
+            pending_engine_cmd: None,
             browser_catalog_dirty: true,
             browser_catalog_cache: Vec::new(),
             browser_vendors_cache: Vec::new(),
@@ -578,8 +606,17 @@ impl StageHostApp {
             app.save_app_config();
         }
         app.saved_session_baseline = app.session.clone();
-        app.refresh_devices_with_defaults(!has_saved_prefs);
-        app.start_audio();
+        app.refresh_devices_async(!has_saved_prefs);
+        if start_in_tray {
+            app.start_audio();
+        } else {
+            // Paint the borderless console window immediately on Frame 1 before initializing drivers/plugins.
+            app.pending_engine_cmd = Some(PendingEngineCommand {
+                transition: EngineTransition::Starting,
+                painted_feedback_frame: false,
+            });
+            app.set_status("Starting audio engine...", false);
+        }
         if app.rescan_plugins_on_startup {
             app.start_plugin_scan();
         }
@@ -900,11 +937,42 @@ impl StageHostApp {
     }
 
     pub fn refresh_devices(&mut self) {
-        self.refresh_devices_with_defaults(false);
+        self.refresh_devices_async(false);
     }
 
-    fn refresh_devices_with_defaults(&mut self, pick_defaults: bool) {
-        match AudioEngine::list_output_devices() {
+    pub fn refresh_devices_async(&mut self, pick_defaults: bool) {
+        if self.device_enum_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ui_ctx = self.ui_ctx.clone();
+        self.device_enum_rx = Some(rx);
+        if std::thread::Builder::new()
+            .name("stagehost-device-enum".to_string())
+            .spawn(move || {
+                let out_res = AudioEngine::list_output_devices().map_err(|e| e.to_string());
+                let in_res = AudioEngine::list_input_devices().map_err(|e| e.to_string());
+                let _ = tx.send((out_res, in_res, pick_defaults));
+                if let Some(ctx) = ui_ctx {
+                    ctx.request_repaint();
+                }
+            })
+            .is_err()
+        {
+            self.device_enum_rx = None;
+            let out_res = AudioEngine::list_output_devices().map_err(|e| e.to_string());
+            let in_res = AudioEngine::list_input_devices().map_err(|e| e.to_string());
+            self.apply_enumerated_devices(out_res, in_res, pick_defaults);
+        }
+    }
+
+    fn apply_enumerated_devices(
+        &mut self,
+        out_res: Result<Vec<AudioDeviceInfo>, String>,
+        in_res: Result<Vec<AudioDeviceInfo>, String>,
+        pick_defaults: bool,
+    ) {
+        match out_res {
             Ok(devs) => {
                 if let Some(ref mut sel) = self.selected_audio_device {
                     if !devs.iter().any(|d| &d.id_string == sel) {
@@ -922,7 +990,7 @@ impl StageHostApp {
                 self.set_status(format!("Failed to enumerate audio drivers: {err}"), true);
             }
         }
-        match AudioEngine::list_input_devices() {
+        match in_res {
             Ok(devs) => {
                 if pick_defaults {
                     pick_default_device(&devs, &mut self.selected_input_device);
@@ -1057,7 +1125,41 @@ impl StageHostApp {
         }
     }
 
+    pub fn request_start_audio(&mut self) {
+        self.pending_engine_cmd = Some(PendingEngineCommand {
+            transition: EngineTransition::Starting,
+            painted_feedback_frame: false,
+        });
+        self.set_status("Starting audio engine...", false);
+        if let Some(ref ctx) = self.ui_ctx {
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn request_stop_audio(&mut self) {
+        self.pending_engine_cmd = Some(PendingEngineCommand {
+            transition: EngineTransition::Stopping,
+            painted_feedback_frame: false,
+        });
+        self.set_status("Stopping audio engine...", false);
+        if let Some(ref ctx) = self.ui_ctx {
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn request_restart_audio(&mut self) {
+        self.pending_engine_cmd = Some(PendingEngineCommand {
+            transition: EngineTransition::Restarting,
+            painted_feedback_frame: false,
+        });
+        self.set_status("Restarting audio engine...", false);
+        if let Some(ref ctx) = self.ui_ctx {
+            ctx.request_repaint();
+        }
+    }
+
     pub fn stop_audio(&mut self) {
+        self.capture_live_plugin_states();
         self.close_all_editors();
         self.test_tone_enabled = false;
         self.audio_engine.stop();
@@ -2329,6 +2431,18 @@ impl StageHostApp {
         self.audio_engine.poll_retired_racks();
         self.flush_debounced_autosave(false);
 
+        if let Some(rx) = self.device_enum_rx.take() {
+            match rx.try_recv() {
+                Ok((out_res, in_res, pick_defaults)) => {
+                    self.apply_enumerated_devices(out_res, in_res, pick_defaults);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.device_enum_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+
         if let Some(rx) = self.driver_probe_rx.take() {
             match rx.try_recv() {
                 Ok((probed_sel, res)) => {
@@ -3270,6 +3384,7 @@ impl StageHostApp {
             driver_notes_loading: false,
             driver_notes_error: None,
             driver_probe_rx: None,
+            device_enum_rx: None,
             input_enabled: true,
             input_gain_db: 0.0,
             input_mode: InputChannelMode::Stereo,
@@ -3359,6 +3474,7 @@ impl StageHostApp {
             autosave_pending_since: None,
             pending_open_editor: None,
             pending_ui_config_load: None,
+            pending_engine_cmd: None,
             browser_catalog_dirty: true,
             browser_catalog_cache: Vec::new(),
             browser_vendors_cache: Vec::new(),
@@ -3562,6 +3678,19 @@ impl eframe::App for StageHostApp {
         self.poll_background_state(ui_visible);
         if ui_visible {
             if self
+                .pending_engine_cmd
+                .as_ref()
+                .is_some_and(|cmd| cmd.painted_feedback_frame)
+            {
+                if let Some(cmd) = self.pending_engine_cmd.take() {
+                    match cmd.transition {
+                        EngineTransition::Starting => self.start_audio(),
+                        EngineTransition::Stopping => self.stop_audio(),
+                        EngineTransition::Restarting => self.restart_audio(),
+                    }
+                }
+            }
+            if self
                 .pending_ui_config_load
                 .as_ref()
                 .is_some_and(|pending| pending.painted_loading_frame)
@@ -3609,21 +3738,15 @@ impl eframe::App for StageHostApp {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
 
-        egui::Panel::top("top_menu_bar")
-            .frame(egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::symmetric(8, 3)))
-            .show(ui, |ui| {
-                panels::draw_menu_bar(self, ui);
-            });
-
-        egui::Panel::top("top_transport")
+        egui::Panel::top("console_header_bridge")
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_CHASSIS)
+                    .fill(theme::BG_PANEL)
                     .stroke(egui::Stroke::new(1.0, theme::BORDER_HAIRLINE))
-                    .inner_margin(egui::Margin::symmetric(8, 6)),
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
             )
             .show(ui, |ui| {
-                panels::draw_top_transport_bar(self, ui);
+                panels::draw_unified_studio_header(self, ui);
             });
 
         egui::Panel::bottom("bottom_status")
@@ -3631,7 +3754,7 @@ impl eframe::App for StageHostApp {
                 egui::Frame::new()
                     .fill(theme::BG_PANEL)
                     .stroke(egui::Stroke::new(1.0, theme::BORDER_HAIRLINE))
-                    .inner_margin(egui::Margin::symmetric(8, 3)),
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
             )
             .show(ui, |ui| {
                 panels::draw_bottom_status_bar(self, ui);
@@ -3640,7 +3763,7 @@ impl eframe::App for StageHostApp {
         if self.show_left_pane {
             egui::Panel::left("left_sidebar")
                 .resizable(true)
-                .default_size(264.0)
+                .default_size(260.0)
                 .size_range(220.0..=380.0)
                 .frame(
                     egui::Frame::new()
@@ -3656,11 +3779,11 @@ impl eframe::App for StageHostApp {
         if self.show_io_strip {
             egui::Panel::right("right_fx_inspector")
                 .resizable(true)
-                .default_size(340.0)
-                .size_range(290.0..=520.0)
+                .default_size(348.0)
+                .size_range(296.0..=520.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(theme::FL_INSPECTOR_BG)
+                        .fill(theme::INSPECTOR_SURFACE)
                         .stroke(egui::Stroke::new(1.0, theme::BORDER_HAIRLINE))
                         .inner_margin(egui::Margin::same(8)),
                 )
@@ -3673,13 +3796,18 @@ impl eframe::App for StageHostApp {
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_CHASSIS)
-                    .inner_margin(egui::Margin::same(6)),
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
             )
             .show(ui, |ui| {
                 mixer_view::draw_center_mixer_strips(self, ui);
             });
 
         panels::draw_modals(self, ui.ctx());
+        theme::handle_borderless_resize_and_frame(ui.ctx(), true);
+        if let Some(ref mut pending_eng) = self.pending_engine_cmd {
+            pending_eng.painted_feedback_frame = true;
+            ui.ctx().request_repaint();
+        }
         if let Some(ref mut pending) = self.pending_ui_config_load {
             pending.painted_loading_frame = true;
             ui.ctx().request_repaint();

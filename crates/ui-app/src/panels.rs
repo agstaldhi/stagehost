@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use audio_core::engine::parse_driver_selection;
 use audio_core::{format_midi_note, AudioDriverBackend};
-use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, CursorIcon, Rect, RichText, Stroke, StrokeKind, Vec2};
 use plugin_host::{PluginFormat, PluginParamInfo};
 use session_core::{
     BuiltInEffectKind, InputChannelMode, KeyBindingAction, KeyComboSpec, PluginKind,
@@ -13,15 +14,15 @@ use uuid::Uuid;
 
 use crate::app::{
     app_config_path, app_preferences_path, is_builtin_shortcut, is_valid_keybind_combo,
-    KeybindDraftAction, PendingSessionAction, PluginFilterFormat, PluginFilterRole,
-    SettingsCategory, StageHostApp,
+    EngineTransition, KeybindDraftAction, PendingSessionAction, PluginFilterFormat,
+    PluginFilterRole, SettingsCategory, StageHostApp,
 };
 use crate::file_dialog;
 use crate::theme::{
     self, ACCENT_AMBER, ACCENT_AMBER_DIM, AUDIO_GREEN, AUDIO_RED, AUDIO_RED_ACTIVE,
     AUDIO_RED_DIM, AUDIO_YELLOW, BG_CHASSIS, BG_PANEL, BG_RACK_HEADER, BG_ROW_EVEN, BG_ROW_ODD,
-    BG_WELL, BORDER_HAIRLINE, BORDER_SUBTLE, TEXT_MUTED, TEXT_ON_ACCENT, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    BG_VOID, BG_WELL, BORDER_HAIRLINE, BORDER_SUBTLE, SIGNAL_MINT, SIGNAL_MINT_DIM, TEXT_MUTED,
+    TEXT_ON_ACCENT, TEXT_PRIMARY, TEXT_SECONDARY, WindowCaptionAction,
 };
 
 fn zebra_row_bg(index: usize) -> Color32 {
@@ -32,10 +33,137 @@ fn zebra_row_bg(index: usize) -> Color32 {
     }
 }
 
-pub fn draw_menu_bar(app: &mut StageHostApp, ui: &mut egui::Ui) {
-    egui::MenuBar::new().ui(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
-        ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
+/// Renders the borderless console bridge uniting brandplate, menus, recessed OLED stage patch monitor,
+/// quick engine/monitor hardware toggles, chromatic tuner pod, and custom window caption controls.
+pub fn draw_unified_studio_header(app: &mut StageHostApp, ui: &mut egui::Ui) {
+    let row_h = 34.0;
+    let full_width = ui.available_width().max(240.0);
+    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(full_width, row_h), egui::Sense::hover());
+    let is_maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+
+    // 1. Right zone: Custom borderless window controls + hardware engine/monitor switches + tuner pod.
+    let mut right_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(row_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    if let Some(win_act) =
+        theme::draw_window_caption_buttons(&mut right_ui, true, true, is_maximized)
+    {
+        match win_act {
+            WindowCaptionAction::MinimizeToTray => app.request_hide_to_tray(ui.ctx()),
+            WindowCaptionAction::Minimize => {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            WindowCaptionAction::ToggleMaximize => {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+            }
+            WindowCaptionAction::Close => {
+                if app.close_to_tray {
+                    app.request_hide_to_tray(ui.ctx());
+                } else {
+                    app.request_exit_app(ui.ctx());
+                }
+            }
+        }
+    }
+    right_ui.add_space(4.0);
+    right_ui.separator();
+    right_ui.add_space(2.0);
+    draw_quick_monitor_controls(app, &mut right_ui);
+    if app.tuner_enabled {
+        right_ui.add_space(2.0);
+        draw_tuner_readout(app, &mut right_ui);
+    }
+    let right_used_min_x = right_ui.min_rect().left();
+
+    // 2. Left zone: StageHost vector emblem + wordmark + compact inline menus (never stretches across bridge).
+    let left_limit_x = (right_used_min_x - 10.0).max(row_rect.left() + 96.0);
+    let left_cap_rect = Rect::from_min_max(row_rect.min, egui::pos2(left_limit_x, row_rect.max.y));
+    let mut left_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(left_cap_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    left_ui.set_clip_rect(left_cap_rect);
+    let menus_min_x = draw_console_brand_and_menus(app, &mut left_ui);
+    let left_used_max_x = left_ui.min_rect().right().min(left_limit_x);
+
+    // 3. Center Recessed Obsidian OLED Stage Patch Monitor.
+    let gap_left = left_used_max_x + 10.0;
+    let gap_right = right_used_min_x - 10.0;
+    let avail_center = gap_right - gap_left;
+    if avail_center >= 156.0 {
+        let oled_w = avail_center.min(368.0);
+        let ideal_cx = row_rect.center().x;
+        let oled_min_x = (ideal_cx - oled_w * 0.5).clamp(gap_left, gap_right - oled_w);
+        let oled_rect = Rect::from_min_size(
+            egui::pos2(oled_min_x, row_rect.center().y - 14.0),
+            Vec2::new(oled_w, 28.0),
+        );
+        draw_oled_stage_bridge(app, ui.painter(), oled_rect);
+        let oled_hover = ui.interact(
+            oled_rect,
+            ui.make_persistent_id("stagehost_oled_bridge_hover"),
+            egui::Sense::hover(),
+        );
+        oled_hover.on_hover_text(
+            "Active Stage Patch (PgUp / PgDn to switch setlist patches | Drag header to move window)",
+        );
+    }
+
+    // 4. Unified borderless window drag & double-click maximize across all non-button header areas
+    // (brand emblem, STAGEHOST title, open bridge flanks, and center OLED monitor), leaving top 5px for North resize.
+    let screen_top = ui.ctx().content_rect().min.y;
+    let pointer_in_drag = !egui::Popup::is_any_open(ui.ctx())
+        && ui.ctx().pointer_latest_pos().is_some_and(|p| {
+            let in_header_y = p.y >= (screen_top + 5.0) && p.y <= row_rect.max.y + 4.0;
+            let left_of_right_controls = p.x >= row_rect.min.x && p.x <= (right_used_min_x - 4.0);
+            let over_menu_buttons = p.x >= (menus_min_x - 2.0) && p.x <= (left_used_max_x + 2.0);
+            in_header_y && left_of_right_controls && !over_menu_buttons
+        });
+    theme::handle_titlebar_drag(
+        ui.ctx(),
+        ui.make_persistent_id("stagehost_main_titlebar_drag"),
+        pointer_in_drag,
+        true,
+        is_maximized,
+    );
+}
+
+/// Draws brand emblem, wordmark, and compact non-expanding menu buttons.
+/// Returns the left X coordinate where the clickable menu buttons start.
+fn draw_console_brand_and_menus(app: &mut StageHostApp, ui: &mut egui::Ui) -> f32 {
+    let running = app.audio_engine.is_running();
+    let (emblem_rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
+    if !crate::icon::paint_app_logo(ui, emblem_rect) {
+        theme::draw_stagehost_emblem(ui.painter(), emblem_rect, running);
+    }
+
+    ui.add_space(2.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new("STAGEHOST")
+                .size(12.0)
+                .strong()
+                .monospace()
+                .color(TEXT_PRIMARY),
+        )
+        .selectable(false),
+    );
+
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(2.0);
+
+    let menus_min_x = ui.cursor().left();
+    ui.scope(|ui| {
+        ui.visuals_mut().button_frame = false;
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.spacing_mut().button_padding = Vec2::new(7.0, 3.0);
+
         ui.menu_button("File", |ui| {
             if ui.button("New Config").clicked() {
                 app.request_new_session();
@@ -68,7 +196,7 @@ pub fn draw_menu_bar(app: &mut StageHostApp, ui: &mut egui::Ui) {
                 }
             }
             ui.separator();
-            if ui.button("Minimize to System Tray").clicked() {
+            if ui.button("Dock to System Tray").clicked() {
                 app.request_hide_to_tray(ui.ctx());
                 ui.close();
             }
@@ -97,14 +225,14 @@ pub fn draw_menu_bar(app: &mut StageHostApp, ui: &mut egui::Ui) {
 
         ui.menu_button("View", |ui| {
             if ui
-                .checkbox(&mut app.show_left_pane, "Config List Pane")
+                .checkbox(&mut app.show_left_pane, "Setlist Patch Bank")
                 .changed()
             {
                 app.save_preferences();
                 ui.close();
             }
             if ui
-                .checkbox(&mut app.show_io_strip, "FX Rack Inspector Panel")
+                .checkbox(&mut app.show_io_strip, "FX Rack Inspector")
                 .changed()
             {
                 app.save_preferences();
@@ -113,7 +241,8 @@ pub fn draw_menu_bar(app: &mut StageHostApp, ui: &mut egui::Ui) {
             ui.separator();
             if ui
                 .add_enabled(
-                    !app.expanded_param_slots.is_empty() || !app.expanded_sidechain_slots.is_empty(),
+                    !app.expanded_param_slots.is_empty()
+                        || !app.expanded_sidechain_slots.is_empty(),
                     egui::Button::new("Collapse All Slot Parameters"),
                 )
                 .clicked()
@@ -125,7 +254,6 @@ pub fn draw_menu_bar(app: &mut StageHostApp, ui: &mut egui::Ui) {
         });
 
         ui.menu_button("Audio", |ui| {
-            let running = app.audio_engine.is_running();
             let engine_label = if running {
                 "Stop Audio Engine"
             } else {
@@ -133,9 +261,9 @@ pub fn draw_menu_bar(app: &mut StageHostApp, ui: &mut egui::Ui) {
             };
             if ui.button(engine_label).clicked() {
                 if running {
-                    app.stop_audio();
+                    app.request_stop_audio();
                 } else {
-                    app.start_audio();
+                    app.request_start_audio();
                 }
                 ui.close();
             }
@@ -143,7 +271,7 @@ pub fn draw_menu_bar(app: &mut StageHostApp, ui: &mut egui::Ui) {
                 .add_enabled(running, egui::Button::new("Restart Audio Engine"))
                 .clicked()
             {
-                app.restart_audio();
+                app.request_restart_audio();
                 ui.close();
             }
             ui.separator();
@@ -210,114 +338,125 @@ pub fn draw_menu_bar(app: &mut StageHostApp, ui: &mut egui::Ui) {
                 ui.close();
             }
         });
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add(
-                egui::Label::new(
-                    RichText::new("PgUp/PgDn: Switch Config")
-                        .small()
-                        .color(TEXT_MUTED),
-                )
-                .truncate(),
-            );
-            ui.separator();
-            if app.is_session_dirty() {
-                ui.label(RichText::new("Modified *").small().color(AUDIO_YELLOW));
-            } else {
-                ui.label(RichText::new("Saved").small().color(TEXT_MUTED));
-            }
-        });
     });
+
+    menus_min_x
 }
 
-pub fn draw_top_transport_bar(app: &mut StageHostApp, ui: &mut egui::Ui) {
-    let row_h = 26.0;
-    let full_width = ui.available_width().max(120.0);
-    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(full_width, row_h), egui::Sense::hover());
-
-    let mut right_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(row_rect)
-            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+fn draw_oled_stage_bridge(app: &StageHostApp, painter: &egui::Painter, rect: Rect) {
+    painter.rect_filled(rect, 6.0, BG_VOID);
+    painter.rect_stroke(rect, 6.0, Stroke::new(1.0, BORDER_HAIRLINE), StrokeKind::Inside);
+    painter.line_segment(
+        [
+            egui::pos2(rect.min.x + 6.0, rect.max.y - 1.0),
+            egui::pos2(rect.max.x - 6.0, rect.max.y - 1.0),
+        ],
+        Stroke::new(1.0, theme::SPECULAR_TOP),
     );
-    draw_quick_monitor_controls(app, &mut right_ui);
-    if app.tuner_enabled {
-        right_ui.separator();
-        draw_tuner_readout(app, &mut right_ui);
+
+    let patch_idx = app
+        .active_setlist_entry_id
+        .and_then(|id| app.set_list.entries.iter().position(|e| e.id == id));
+    let slot_tag = match patch_idx {
+        Some(idx) => format!("P{:02}", idx + 1),
+        None => "RIG".to_string(),
+    };
+
+    let pill_rect = Rect::from_min_size(
+        egui::pos2(rect.min.x + 5.0, rect.center().y - 9.0),
+        Vec2::new(34.0, 18.0),
+    );
+    painter.rect_filled(pill_rect, 3.0, ACCENT_AMBER_DIM);
+    painter.rect_stroke(
+        pill_rect,
+        3.0,
+        Stroke::new(1.0, ACCENT_AMBER),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        pill_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        &slot_tag,
+        egui::FontId::monospace(9.5),
+        ACCENT_AMBER,
+    );
+
+    let (title_text, title_col) = if let Some(ref pending) = app.pending_ui_config_load {
+        (format!("Loading {}...", pending.label), ACCENT_AMBER)
+    } else {
+        (app.active_config_display_name(), TEXT_PRIMARY)
+    };
+
+    let is_dirty = app.is_session_dirty();
+    let show_sync_badge = rect.width() >= 210.0;
+    let right_pad = if show_sync_badge { 52.0 } else { 8.0 };
+    let text_clip = Rect::from_min_max(
+        egui::pos2(pill_rect.max.x + 8.0, rect.min.y + 2.0),
+        egui::pos2(
+            (rect.max.x - right_pad).max(pill_rect.max.x + 24.0),
+            rect.max.y - 2.0,
+        ),
+    );
+    painter.with_clip_rect(text_clip).text(
+        egui::pos2(text_clip.min.x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &title_text,
+        egui::FontId::proportional(13.0),
+        title_col,
+    );
+
+    if show_sync_badge {
+        let sync_rect = Rect::from_min_size(
+            egui::pos2(rect.max.x - 45.0, rect.center().y - 8.5),
+            Vec2::new(40.0, 17.0),
+        );
+        let sync_fill = if is_dirty { ACCENT_AMBER_DIM } else { BG_PANEL };
+        let sync_stroke = if is_dirty { ACCENT_AMBER } else { BORDER_SUBTLE };
+        let sync_txt = if is_dirty { "MOD*" } else { "SYNC" };
+        let sync_col = if is_dirty { ACCENT_AMBER } else { TEXT_MUTED };
+        painter.rect_filled(sync_rect, 3.0, sync_fill);
+        painter.rect_stroke(
+            sync_rect,
+            3.0,
+            Stroke::new(1.0, sync_stroke),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            sync_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            sync_txt,
+            egui::FontId::monospace(8.8),
+            sync_col,
+        );
     }
-
-    let right_used_min_x = right_ui.min_rect().left();
-    let right_margin = (row_rect.right() - right_used_min_x + 12.0).max(0.0);
-    let sym_half = (row_rect.width() * 0.5 - right_margin).max(60.0);
-    let center_x = row_rect.center().x;
-    let center_rect = if (center_x + sym_half) <= right_used_min_x - 8.0
-        && (center_x - sym_half) >= row_rect.left()
-    {
-        egui::Rect::from_min_max(
-            egui::pos2(center_x - sym_half, row_rect.top()),
-            egui::pos2(center_x + sym_half, row_rect.bottom()),
-        )
-    } else {
-        egui::Rect::from_min_max(
-            row_rect.min,
-            egui::pos2(
-                (right_used_min_x - 8.0).max(row_rect.left() + 60.0),
-                row_rect.bottom(),
-            ),
-        )
-    };
-
-    let mut center_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(center_rect)
-            .layout(egui::Layout::centered_and_justified(
-                egui::Direction::LeftToRight,
-            )),
-    );
-    draw_stage_display(app, &mut center_ui);
-}
-
-fn draw_stage_display(app: &StageHostApp, ui: &mut egui::Ui) {
-    let label = if let Some(ref pending) = app.pending_ui_config_load {
-        RichText::new(format!("Loading {}...", pending.label))
-            .size(14.5)
-            .strong()
-            .color(ACCENT_AMBER)
-    } else {
-        RichText::new(app.active_config_display_name())
-            .size(14.5)
-            .strong()
-            .color(TEXT_PRIMARY)
-    };
-    ui.add(egui::Label::new(label).truncate());
 }
 
 fn draw_tuner_readout(app: &StageHostApp, ui: &mut egui::Ui) {
     let reading = app.telemetry.tuner;
     egui::Frame::new()
-        .fill(BG_WELL)
+        .fill(BG_VOID)
         .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
-        .corner_radius(CornerRadius::same(2))
+        .corner_radius(CornerRadius::same(4))
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 if reading.active {
                     let note = format_midi_note(reading.midi_note);
                     let color = if reading.cents.abs() <= 5.0 {
-                        AUDIO_GREEN
+                        SIGNAL_MINT
                     } else {
                         ACCENT_AMBER
                     };
                     ui.label(RichText::new(note).strong().monospace().color(color));
                     theme::draw_tuner_deviation_bar(ui, reading.cents, true);
                     ui.label(
-                        RichText::new(format!("{:+.0}c ({:.1} Hz)", reading.cents, reading.freq_hz))
+                        RichText::new(format!("{:+.0}c", reading.cents))
                             .small()
                             .monospace()
                             .color(TEXT_SECONDARY),
                     );
                 } else {
-                    ui.label(RichText::new("--").small().monospace().color(TEXT_MUTED));
+                    ui.label(RichText::new("TUNER").small().monospace().color(TEXT_MUTED));
                     theme::draw_tuner_deviation_bar(ui, 0.0, false);
                 }
             });
@@ -327,41 +466,41 @@ fn draw_tuner_readout(app: &StageHostApp, ui: &mut egui::Ui) {
 fn draw_quick_monitor_controls(app: &mut StageHostApp, ui: &mut egui::Ui) {
     let engine_running = app.audio_engine.is_running();
     let mut mon_muted = app.output_muted;
-    let (mon_label, off_color) = if mon_muted {
-        ("Mon: MUTE", TEXT_PRIMARY)
+    let (mon_label, mon_fg) = if mon_muted {
+        ("MON: MUTE", TEXT_PRIMARY)
     } else if engine_running {
-        ("Mon: ON", TEXT_PRIMARY)
+        ("MON: ON", TEXT_PRIMARY)
     } else {
-        ("Mon: OFF", TEXT_MUTED)
+        ("MON: OFF", TEXT_MUTED)
     };
-    let hover = if !engine_running && !mon_muted {
-        "Audio engine is stopped (no sound). Start Engine to activate Monitor Out, or click to pre-mute."
+    let mon_hover = if !engine_running && !mon_muted {
+        "Audio engine is stopped. Click ENG to start audio, or click here to pre-mute Monitor Out."
     } else {
-        "Mute speaker output while keeping Input, Rack meters, and Tuner active"
+        "Mute speaker monitor output while keeping Input, Rack meters, and Tuner active"
     };
     if theme::draw_hardware_toggle(
         ui,
         &mut mon_muted,
         mon_label,
         AUDIO_RED_ACTIVE,
-        off_color,
+        mon_fg,
         74.0,
     )
-    .on_hover_text(hover)
+    .on_hover_text(mon_hover)
     .clicked()
     {
         app.set_output_muted(mon_muted);
     }
 
     let mut in_muted = !app.input_enabled;
-    let in_label = if app.input_enabled { "In: ON" } else { "In: MUTE" };
+    let in_label = if app.input_enabled { "IN: ON" } else { "IN: MUTE" };
     if theme::draw_hardware_toggle(
         ui,
         &mut in_muted,
         in_label,
         AUDIO_RED_DIM,
         AUDIO_RED,
-        64.0,
+        62.0,
     )
     .on_hover_text("Mute live audio input capture before racks and input meter")
     .clicked()
@@ -379,18 +518,50 @@ fn draw_quick_monitor_controls(app: &mut StageHostApp, ui: &mut egui::Ui) {
         );
     }
 
+    if let Some(ref pending_eng) = app.pending_engine_cmd {
+        let mut busy_on = true;
+        let busy_label = match pending_eng.transition {
+            EngineTransition::Starting => "ENG: INIT",
+            EngineTransition::Stopping => "ENG: STOP",
+            EngineTransition::Restarting => "ENG: SYNC",
+        };
+        let _ = theme::draw_hardware_toggle(
+            ui,
+            &mut busy_on,
+            busy_label,
+            ACCENT_AMBER_DIM,
+            ACCENT_AMBER,
+            72.0,
+        )
+        .on_hover_text("Audio engine transition in progress...");
+    } else {
+        let mut eng_toggle = engine_running;
+        let eng_label = if engine_running { "ENG: ON" } else { "ENG: OFF" };
+        if theme::draw_hardware_toggle(
+            ui,
+            &mut eng_toggle,
+            eng_label,
+            SIGNAL_MINT_DIM,
+            SIGNAL_MINT,
+            72.0,
+        )
+        .on_hover_text("Toggle real-time audio engine (ASIO / WASAPI)")
+        .clicked()
+        {
+            if eng_toggle {
+                app.request_start_audio();
+            } else {
+                app.request_stop_audio();
+            }
+        }
+    }
+
     if !app.show_io_strip {
         theme::draw_stereo_meter(
             ui,
             app.telemetry.master_peak_l,
             app.telemetry.master_peak_r,
-            64.0,
-        );
-        theme::draw_stereo_meter(
-            ui,
-            app.telemetry.input_peak_l,
-            app.telemetry.input_peak_r,
-            52.0,
+            58.0,
         );
     }
 }
@@ -423,19 +594,35 @@ pub fn draw_bottom_status_bar(app: &StageHostApp, ui: &mut egui::Ui) {
 }
 
 fn draw_status_activity_banner(ui: &mut egui::Ui, app: &StageHostApp) {
-    let (live_busy, msg, is_error) = if let Some(ref pending) = app.pending_ui_config_load {
-        (true, format!("Loading config '{}'...", pending.label), false)
-    } else if app.is_scanning_plugins() {
-        (true, "Scanning VST3 / VST2 / CLAP plugins...".to_string(), false)
-    } else if app.driver_notes_loading {
-        (true, "Probing ASIO audio driver...".to_string(), false)
-    } else if let Some((ref banner_msg, is_err)) = app.status_banner {
-        (false, banner_msg.clone(), is_err)
-    } else if app.audio_engine.is_running() {
-        (false, "Audio engine ready".to_string(), false)
-    } else {
-        (false, "Ready (Audio Stopped)".to_string(), false)
-    };
+    let (live_busy, msg, is_error): (bool, Cow<'_, str>, bool) =
+        if let Some(ref pending_eng) = app.pending_engine_cmd {
+            let txt = match pending_eng.transition {
+                EngineTransition::Starting => "Starting audio engine...",
+                EngineTransition::Stopping => "Stopping audio engine...",
+                EngineTransition::Restarting => "Restarting audio engine...",
+            };
+            (true, Cow::Borrowed(txt), false)
+        } else if let Some(ref pending) = app.pending_ui_config_load {
+            (
+                true,
+                Cow::Owned(format!("Loading config '{}'...", pending.label)),
+                false,
+            )
+        } else if app.is_scanning_plugins() {
+            (
+                true,
+                Cow::Borrowed("Scanning VST3 / VST2 / CLAP plugins..."),
+                false,
+            )
+        } else if app.driver_notes_loading {
+            (true, Cow::Borrowed("Probing ASIO audio driver..."), false)
+        } else if let Some((ref banner_msg, is_err)) = app.status_banner {
+            (false, Cow::Borrowed(banner_msg.as_str()), is_err)
+        } else if app.audio_engine.is_running() {
+            (false, Cow::Borrowed("Audio engine online"), false)
+        } else {
+            (false, Cow::Borrowed("Standby (Audio Stopped)"), false)
+        };
 
     let is_fresh = app
         .status_updated_at
@@ -446,7 +633,7 @@ fn draw_status_activity_banner(ui: &mut egui::Ui, app: &StageHostApp) {
     } else if live_busy {
         ACCENT_AMBER
     } else if app.audio_engine.is_running() {
-        AUDIO_GREEN
+        SIGNAL_MINT
     } else {
         TEXT_MUTED
     };
@@ -465,18 +652,33 @@ fn draw_status_activity_banner(ui: &mut egui::Ui, app: &StageHostApp) {
     } else if live_busy {
         ACCENT_AMBER
     } else if is_fresh {
-        AUDIO_GREEN
+        SIGNAL_MINT
     } else {
         TEXT_SECONDARY
     };
 
-    let lbl_resp = ui.add(egui::Label::new(RichText::new(&msg).small().color(text_color)).truncate());
+    let lbl_resp = ui.add(
+        egui::Label::new(RichText::new(msg.as_ref()).small().color(text_color)).truncate(),
+    );
     if !msg.is_empty() {
-        lbl_resp.on_hover_text(&msg);
+        lbl_resp.on_hover_text(msg.as_ref());
     }
 }
 
+fn draw_telemetry_pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    egui::Frame::new()
+        .fill(BG_VOID)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(egui::Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(10.5).monospace().color(color));
+        })
+        .response
+}
+
 fn draw_status_telemetry(ui: &mut egui::Ui, app: &StageHostApp) {
+    ui.spacing_mut().item_spacing.x = 5.0;
     let t = &app.telemetry;
     let cpu_color = if t.cpu_load_pct > 80.0 {
         AUDIO_RED
@@ -485,31 +687,22 @@ fn draw_status_telemetry(ui: &mut egui::Ui, app: &StageHostApp) {
     } else {
         TEXT_SECONDARY
     };
-    ui.label(
-        RichText::new(format!("XRuns: {}", t.xrun_count))
-            .small()
-            .monospace()
-            .color(if t.xrun_count > 0 {
-                AUDIO_YELLOW
-            } else {
-                TEXT_MUTED
-            }),
+    draw_telemetry_pill(
+        ui,
+        &format!("XRUN {}", t.xrun_count),
+        if t.xrun_count > 0 {
+            AUDIO_YELLOW
+        } else {
+            TEXT_MUTED
+        },
     );
-    ui.separator();
-    ui.label(
-        RichText::new(format!("CPU {:.1}%", t.cpu_load_pct))
-            .small()
-            .monospace()
-            .color(cpu_color),
+    draw_telemetry_pill(ui, &format!("CPU {:.1}%", t.cpu_load_pct), cpu_color);
+    draw_telemetry_pill(
+        ui,
+        &format!("{} Hz / {} smp", t.sample_rate, t.buffer_frames),
+        TEXT_SECONDARY,
     );
-    ui.separator();
-    ui.label(
-        RichText::new(format!("{} Hz / {} smp", t.sample_rate, t.buffer_frames))
-            .small()
-            .monospace()
-            .color(TEXT_SECONDARY),
-    );
-    ui.separator();
+
     let sr_safe = if t.sample_rate > 0 {
         t.sample_rate
     } else {
@@ -529,27 +722,21 @@ fn draw_status_telemetry(ui: &mut egui::Ui, app: &StageHostApp) {
     let fx_ms = format_delay_ms(fx_smp, sr_safe);
     let total_ms = buf_ms + fx_ms;
     let delay_label = if fx_smp > 0 {
-        format!("Delay: {total_ms:.1} ms (Buf {buf_ms:.1} + FX {fx_ms:.1})")
+        format!("{total_ms:.1} ms ({buf_ms:.1}+{fx_ms:.1})")
     } else {
-        format!("Delay: {buf_ms:.1} ms")
+        format!("{buf_ms:.1} ms")
     };
     let delay_color = if fx_smp > 0 {
         ACCENT_AMBER
     } else {
         TEXT_SECONDARY
     };
-    ui.label(
-        RichText::new(delay_label)
-            .small()
-            .monospace()
-            .color(delay_color),
-    )
-    .on_hover_ui(move |ui| {
+    draw_telemetry_pill(ui, &delay_label, delay_color).on_hover_ui(move |ui| {
         ui.label(format!(
             "Audio buffer: {buf_frames} smp ({buf_ms:.2} ms)\nActive plugin chain delay: {fx_smp} smp ({fx_ms:.2} ms)\nTotal buffer + plugin delay: {total_ms:.2} ms"
         ));
     });
-    ui.separator();
+
     let out_name = if app.audio_engine.is_running() {
         app.audio_engine.active_device_name()
     } else {
@@ -568,8 +755,8 @@ fn draw_section_header(ui: &mut egui::Ui, title: &str, hint: Option<&str>) {
     egui::Frame::new()
         .fill(BG_RACK_HEADER)
         .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
-        .corner_radius(CornerRadius::same(2))
-        .inner_margin(egui::Margin::symmetric(8, 4))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).small().strong().color(TEXT_PRIMARY));
@@ -646,23 +833,67 @@ fn draw_session_list_general_menu(app: &mut StageHostApp, ui: &mut egui::Ui) {
 }
 
 fn draw_session_list_section(app: &mut StageHostApp, ui: &mut egui::Ui) {
+    let total_entries = app.set_list.entries.len();
     let header_resp = egui::Frame::new()
         .fill(BG_RACK_HEADER)
         .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
-        .corner_radius(CornerRadius::same(2))
-        .inner_margin(egui::Margin::symmetric(8, 4))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("CONFIG LIST")
+                    RichText::new("SETLIST PATCHES")
                         .small()
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
+                if total_entries > 0 {
+                    ui.label(
+                        RichText::new(format!("({total_entries})"))
+                            .small()
+                            .monospace()
+                            .color(TEXT_MUTED),
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_sized([22.0, 18.0], egui::Button::new(RichText::new("+").strong()))
+                    let (btn_rect, btn_resp) =
+                        ui.allocate_exact_size(Vec2::new(22.0, 20.0), egui::Sense::click());
+                    if btn_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let fill = if btn_resp.hovered() {
+                        ACCENT_AMBER_DIM
+                    } else {
+                        BG_VOID
+                    };
+                    let stroke_col = if btn_resp.hovered() {
+                        ACCENT_AMBER
+                    } else {
+                        BORDER_HAIRLINE
+                    };
+                    ui.painter().rect_filled(btn_rect, 4.0, fill);
+                    ui.painter().rect_stroke(
+                        btn_rect,
+                        4.0,
+                        Stroke::new(1.0, stroke_col),
+                        StrokeKind::Inside,
+                    );
+                    let c = btn_rect.center();
+                    let plus_col = if btn_resp.hovered() {
+                        ACCENT_AMBER
+                    } else {
+                        TEXT_PRIMARY
+                    };
+                    ui.painter().line_segment(
+                        [egui::pos2(c.x - 4.0, c.y), egui::pos2(c.x + 4.0, c.y)],
+                        Stroke::new(1.5, plus_col),
+                    );
+                    ui.painter().line_segment(
+                        [egui::pos2(c.x, c.y - 4.0), egui::pos2(c.x, c.y + 4.0)],
+                        Stroke::new(1.5, plus_col),
+                    );
+                    if btn_resp
                         .on_hover_text("Add saved config file from Windows Explorer")
                         .clicked()
                     {
@@ -675,42 +906,39 @@ fn draw_session_list_section(app: &mut StageHostApp, ui: &mut egui::Ui) {
         draw_session_list_general_menu(app, ui);
     });
 
-    ui.add_space(4.0);
+    ui.add_space(6.0);
 
     let mut load_entry: Option<Uuid> = None;
     let mut keybind_entry: Option<Uuid> = None;
     let mut remove_entry: Option<Uuid> = None;
     let mut move_swap: Option<(usize, usize)> = None;
-    let total_entries = app.set_list.entries.len();
 
     let list_frame = egui::Frame::new()
         .fill(BG_WELL)
-        .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
-        .corner_radius(CornerRadius::same(2))
-        .inner_margin(4.0)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(6.0)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             if app.set_list.entries.is_empty() {
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new("No config presets yet. Click '+' to add from Explorer.")
-                            .small()
-                            .color(TEXT_MUTED),
+                        RichText::new(
+                            "No stage patches queued yet.\nClick '+' above or right-click here to save or import a rig config.",
+                        )
+                        .small()
+                        .color(TEXT_MUTED),
                     )
                     .wrap(),
                 );
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 return;
             }
 
+            ui.spacing_mut().item_spacing.y = 4.0;
             for (idx, entry) in app.set_list.entries.iter().enumerate() {
                 let is_active = app.active_setlist_entry_id == Some(entry.id);
-                let row_fill = if is_active {
-                    ACCENT_AMBER_DIM
-                } else {
-                    zebra_row_bg(idx)
-                };
                 let matching_combo = app
                     .session
                     .key_bindings
@@ -724,54 +952,97 @@ fn draw_session_list_section(app: &mut StageHostApp, ui: &mut egui::Ui) {
                                     || (!path.as_os_str().is_empty() && *path == entry.session_path)
                             )
                     })
-                    .map(|b| b.combo.clone());
+                    .map(|b| &b.combo);
+
+                let row_fill = if is_active {
+                    ACCENT_AMBER_DIM
+                } else {
+                    zebra_row_bg(idx)
+                };
+                let row_stroke = if is_active {
+                    Stroke::new(1.2, ACCENT_AMBER)
+                } else {
+                    Stroke::new(1.0, BORDER_SUBTLE)
+                };
 
                 let row_resp = egui::Frame::new()
                     .fill(row_fill)
-                    .stroke(if is_active {
-                        Stroke::new(1.0, ACCENT_AMBER)
-                    } else {
-                        Stroke::NONE
-                    })
-                    .inner_margin(egui::Margin::symmetric(6, 4))
+                    .stroke(row_stroke)
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(egui::Margin::symmetric(6, 5))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        let label_text = format!("{}. {}", idx + 1, entry.title);
-                        let rich_label = if is_active {
-                            RichText::new(label_text).strong().color(ACCENT_AMBER)
-                        } else {
-                            RichText::new(label_text).color(TEXT_PRIMARY)
-                        };
-
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
+                            let slot_fill = if is_active { ACCENT_AMBER } else { BG_PANEL };
+                            let slot_fg = if is_active { TEXT_ON_ACCENT } else { TEXT_MUTED };
+                            egui::Frame::new()
+                                .fill(slot_fill)
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:02}", idx + 1))
+                                            .size(10.0)
+                                            .monospace()
+                                            .strong()
+                                            .color(slot_fg),
+                                    );
+                                });
+
                             let max_name_w = if matching_combo.is_some() {
-                                (ui.available_width() - 62.0).max(60.0)
+                                (ui.available_width() - 56.0).max(52.0)
                             } else {
                                 ui.available_width()
                             };
+                            let rich_label = if is_active {
+                                RichText::new(&entry.title).strong().color(TEXT_PRIMARY)
+                            } else {
+                                RichText::new(&entry.title).color(TEXT_PRIMARY)
+                            };
                             ui.scope(|ui| {
                                 ui.set_max_width(max_name_w);
-                                ui.add(egui::Label::new(rich_label).truncate());
+                                ui.add(
+                                    egui::Label::new(rich_label)
+                                        .truncate()
+                                        .selectable(false),
+                                );
                             });
-                            if let Some(ref combo) = matching_combo {
-                                ui.label(
-                                    RichText::new(format!("[{}]", combo.display_label()))
-                                        .small()
-                                        .monospace()
-                                        .color(ACCENT_AMBER),
+
+                            if let Some(combo) = matching_combo {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        egui::Frame::new()
+                                            .fill(BG_VOID)
+                                            .stroke(Stroke::new(1.0, ACCENT_AMBER))
+                                            .corner_radius(CornerRadius::same(3))
+                                            .inner_margin(egui::Margin::symmetric(4, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(combo.display_label())
+                                                        .size(9.5)
+                                                        .monospace()
+                                                        .color(ACCENT_AMBER),
+                                                );
+                                            });
+                                    },
                                 );
                             }
                         });
                     })
                     .response
-                    .interact(egui::Sense::click())
-                    .on_hover_ui(|ui| {
-                        ui.label(format!(
-                            "Click to switch | Right-click for Keybind / options\n{}",
-                            entry.session_path.display()
-                        ));
-                    });
+                    .interact(egui::Sense::click());
+
+                if row_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let row_resp = row_resp.on_hover_ui(|ui| {
+                    ui.label(format!(
+                        "Click to switch patch | Right-click for Keybind & order\n{}",
+                        entry.session_path.display()
+                    ));
+                });
 
                 if row_resp.clicked() {
                     load_entry = Some(entry.id);
@@ -779,7 +1050,7 @@ fn draw_session_list_section(app: &mut StageHostApp, ui: &mut egui::Ui) {
                 row_resp.context_menu(|ui| {
                     ui.label(RichText::new(&entry.title).small().strong().color(ACCENT_AMBER));
                     ui.separator();
-                    if ui.button("Switch to This Config").clicked() {
+                    if ui.button("Switch to This Patch").clicked() {
                         load_entry = Some(entry.id);
                         ui.close();
                     }
@@ -796,7 +1067,7 @@ fn draw_session_list_section(app: &mut StageHostApp, ui: &mut egui::Ui) {
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button("Remove from Config List").clicked() {
+                    if ui.button("Remove from Setlist").clicked() {
                         remove_entry = Some(entry.id);
                         ui.close();
                     }
@@ -1244,8 +1515,10 @@ fn draw_unsaved_confirm_modal(app: &mut StageHostApp, ctx: &egui::Context) {
 
     let builder = egui::ViewportBuilder::default()
         .with_title("Unsaved Config Changes - StageHost")
-        .with_inner_size([460.0, 155.0])
-        .with_min_inner_size([380.0, 135.0])
+        .with_inner_size([460.0, 185.0])
+        .with_min_inner_size([380.0, 170.0])
+        .with_decorations(false)
+        .with_has_shadow(true)
         .with_resizable(false)
         .with_minimize_button(false)
         .with_maximize_button(false);
@@ -1256,6 +1529,19 @@ fn draw_unsaved_confirm_modal(app: &mut StageHostApp, ctx: &egui::Context) {
         }) {
             keep_open = false;
         }
+
+        egui::Panel::top("unsaved_confirm_titlebar")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(ui, |ui| {
+                if theme::draw_modal_titlebar(ui, "Unsaved Config Changes", None, false) {
+                    keep_open = false;
+                }
+            });
 
         egui::Panel::bottom("unsaved_confirm_footer")
             .frame(
@@ -1276,7 +1562,11 @@ fn draw_unsaved_confirm_modal(app: &mut StageHostApp, ctx: &egui::Context) {
                         choice = Some(false);
                     }
                     if ui
-                        .button(RichText::new("Save & Continue").strong().color(ACCENT_AMBER))
+                        .button(
+                            RichText::new("Save & Continue")
+                                .strong()
+                                .color(TEXT_ON_ACCENT),
+                        )
                         .clicked()
                     {
                         choice = Some(true);
@@ -1295,6 +1585,7 @@ fn draw_unsaved_confirm_modal(app: &mut StageHostApp, ctx: &egui::Context) {
                     egui::Label::new(RichText::new(&prompt_text).color(TEXT_PRIMARY)).wrap(),
                 );
             });
+        theme::handle_borderless_resize_and_frame(ui.ctx(), false);
     });
 
     if !keep_open {
@@ -1333,8 +1624,10 @@ fn draw_settings_modal(app: &mut StageHostApp, ctx: &egui::Context) {
 
     let builder = egui::ViewportBuilder::default()
         .with_title("Options - StageHost")
-        .with_inner_size([840.0, 540.0])
-        .with_min_inner_size([720.0, 440.0]);
+        .with_inner_size([840.0, 560.0])
+        .with_min_inner_size([720.0, 460.0])
+        .with_decorations(false)
+        .with_has_shadow(true);
 
     ctx.show_viewport_immediate(options_viewport_id(), builder, |ui, _class| {
         if ui.ctx().input(|i| {
@@ -1342,6 +1635,24 @@ fn draw_settings_modal(app: &mut StageHostApp, ctx: &egui::Context) {
         }) {
             app.show_settings = false;
         }
+
+        egui::Panel::top("options_borderless_titlebar")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(ui, |ui| {
+                if theme::draw_modal_titlebar(
+                    ui,
+                    "Console Options",
+                    Some("AUDIO ENGINE / PLUGINS / WORKSPACE"),
+                    true,
+                ) {
+                    app.show_settings = false;
+                }
+            });
 
         egui::Panel::bottom("options_footer_panel")
             .frame(
@@ -1424,12 +1735,13 @@ fn draw_settings_modal(app: &mut StageHostApp, ctx: &egui::Context) {
                         SettingsCategory::Workspace => draw_settings_workspace_page(app, ui),
                     });
             });
+        theme::handle_borderless_resize_and_frame(ui.ctx(), true);
     });
 }
 
 fn draw_settings_nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
     let fill = if selected {
-        BG_RACK_HEADER
+        ACCENT_AMBER_DIM
     } else {
         Color32::TRANSPARENT
     };
@@ -1443,8 +1755,12 @@ fn draw_settings_nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> boo
     let btn = egui::Button::new(RichText::new(label).color(text_col).strong())
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(2));
-    ui.add_sized([row_w, 28.0], btn).clicked()
+        .corner_radius(CornerRadius::same(5));
+    let resp = ui.add_sized([row_w, 28.0], btn);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp.clicked()
 }
 
 fn draw_settings_page_banner(ui: &mut egui::Ui, title: &str) {
@@ -1659,9 +1975,8 @@ fn draw_settings_audio_page(app: &mut StageHostApp, ui: &mut egui::Ui) {
                 }
             }
             ui.add_space(6.0);
-            let link_color = Color32::from_rgb(0x52, 0x9C, 0xE2);
             let notes_resp = ui.add(
-                egui::Button::new(RichText::new("Notes about this driver").color(link_color))
+                egui::Button::new(RichText::new("Notes about this driver").color(ACCENT_AMBER))
                     .frame(false),
             );
             if notes_resp.clicked() {
@@ -1833,7 +2148,7 @@ fn draw_settings_audio_page(app: &mut StageHostApp, ui: &mut egui::Ui) {
             .clicked()
         {
             app.save_preferences();
-            app.start_audio();
+            app.request_restart_audio();
         }
         if ui.button("Refresh Devices").clicked() {
             app.refresh_devices();
@@ -3274,8 +3589,10 @@ fn draw_add_plugin_modal(app: &mut StageHostApp, ctx: &egui::Context) {
 
     let builder = egui::ViewportBuilder::default()
         .with_title("Insert Plugin - StageHost")
-        .with_inner_size([840.0, 560.0])
-        .with_min_inner_size([680.0, 440.0]);
+        .with_inner_size([860.0, 580.0])
+        .with_min_inner_size([680.0, 460.0])
+        .with_decorations(false)
+        .with_has_shadow(true);
 
     ctx.show_viewport_immediate(add_plugin_viewport_id(), builder, |ui, _class| {
         if ui.ctx().input(|i| {
@@ -3283,6 +3600,20 @@ fn draw_add_plugin_modal(app: &mut StageHostApp, ctx: &egui::Context) {
         }) {
             open = false;
         }
+
+        egui::Panel::top("add_plugin_borderless_titlebar")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(ui, |ui| {
+                let sub = format!("TARGET RACK: {}", target_rack_name);
+                if theme::draw_modal_titlebar(ui, "Insert Plugin Module", Some(&sub), true) {
+                    open = false;
+                }
+            });
 
         let mut catalog = Vec::new();
         let mut vendors = Vec::new();
@@ -3378,6 +3709,7 @@ fn draw_add_plugin_modal(app: &mut StageHostApp, ctx: &egui::Context) {
 
         app.browser_catalog_cache = catalog;
         app.browser_vendors_cache = vendors;
+        theme::handle_borderless_resize_and_frame(ui.ctx(), true);
     });
 
     if let Some((name, kind)) = chosen {
@@ -3525,8 +3857,10 @@ fn draw_keybindings_modal(app: &mut StageHostApp, ctx: &egui::Context) {
 
     let builder = egui::ViewportBuilder::default()
         .with_title("Key Bindings (Plugin & Rack Shortcuts) - StageHost")
-        .with_inner_size([740.0, 540.0])
-        .with_min_inner_size([620.0, 420.0]);
+        .with_inner_size([760.0, 560.0])
+        .with_min_inner_size([620.0, 440.0])
+        .with_decorations(false)
+        .with_has_shadow(true);
 
     ctx.show_viewport_immediate(keybindings_viewport_id(), builder, |ui, _class| {
         if ui.ctx().input(|i| i.viewport().close_requested()) {
@@ -3537,6 +3871,24 @@ fn draw_keybindings_modal(app: &mut StageHostApp, ctx: &egui::Context) {
         {
             open = false;
         }
+
+        egui::Panel::top("keybindings_borderless_titlebar")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(ui, |ui| {
+                if theme::draw_modal_titlebar(
+                    ui,
+                    "Key Bindings Manager",
+                    Some("GLOBAL & LIVE STAGE SHORTCUTS"),
+                    true,
+                ) {
+                    open = false;
+                }
+            });
 
         egui::Panel::bottom("keybindings_footer")
             .frame(
@@ -3556,7 +3908,7 @@ fn draw_keybindings_modal(app: &mut StageHostApp, ctx: &egui::Context) {
                         |ui| {
                             let hint_txt = if has_pending_draft {
                                 format!(
-                                    "Pending key '{}' — click '+ Add Keybind' or 'Save & Close'",
+                                    "Pending key '{}': click '+ Add Keybind' or 'Save & Close'",
                                     app.keybind_draft_combo.display_label()
                                 )
                             } else {
@@ -3584,7 +3936,7 @@ fn draw_keybindings_modal(app: &mut StageHostApp, ctx: &egui::Context) {
                                         egui::Button::new(
                                             RichText::new("Save & Close").strong().color(TEXT_ON_ACCENT),
                                         )
-                                        .fill(theme::FL_MINT_GREEN),
+                                        .fill(theme::SIGNAL_MINT),
                                     )
                                     .clicked()
                                 {
@@ -3641,6 +3993,7 @@ fn draw_keybindings_modal(app: &mut StageHostApp, ctx: &egui::Context) {
                         draw_keybinding_creator(app, ui);
                     });
             });
+        theme::handle_borderless_resize_and_frame(ui.ctx(), true);
     });
 
     if !open {
@@ -4198,7 +4551,7 @@ fn draw_keybinding_creator(app: &mut StageHostApp, ui: &mut egui::Ui) {
                             .strong()
                             .color(TEXT_ON_ACCENT),
                     )
-                    .fill(theme::FL_MINT_GREEN)
+                    .fill(theme::SIGNAL_MINT)
                 } else {
                     egui::Button::new("+ Add Keybind")
                 };

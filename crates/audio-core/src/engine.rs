@@ -389,7 +389,9 @@ impl AudioEngine {
         })?;
 
         let display_id = format!("{WASAPI_PREFIX}{device_name}");
-        let (min_sr, max_sr) = query_sample_rate_bounds(&device, false);
+        let default_sr = default_cfg.sample_rate();
+        let min_sr = sample_rate.min(default_sr).min(44_100);
+        let max_sr = sample_rate.max(default_sr).max(48_000);
         let notes = notes_for_wasapi(&display_id, channels as usize, min_sr, max_sr, &input_name);
         self.stream = Some(stream);
         self.input_stream = input_stream;
@@ -784,11 +786,16 @@ fn try_start_input_stream(
         return Ok((None, String::new(), target_sample_rate));
     };
 
-    let (min_sr, max_sr) = query_sample_rate_bounds(&device, true);
-    let capture_sr = if target_sample_rate >= min_sr && target_sample_rate <= max_sr {
+    let default_sr = default_cfg.sample_rate();
+    let capture_sr = if default_sr == target_sample_rate {
         target_sample_rate
     } else {
-        default_cfg.sample_rate()
+        let (min_sr, max_sr) = query_sample_rate_bounds(&device, true);
+        if target_sample_rate >= min_sr && target_sample_rate <= max_sr {
+            target_sample_rate
+        } else {
+            default_sr
+        }
     };
     let channels = default_cfg.channels().max(1);
     let stream_cfg = StreamConfig {
